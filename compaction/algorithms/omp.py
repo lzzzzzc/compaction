@@ -6,7 +6,7 @@ Uses orthogonal matching pursuit to greedily select keys that best
 approximate the partition function over attention scores.
 """
 import torch
-from typing import Tuple, List, Optional
+from typing import Dict, Tuple, List, Optional
 from .base import CompactionAlgorithm
 
 
@@ -337,6 +337,80 @@ class OMPCompaction(CompactionAlgorithm):
         _, _, indices = self._select_keys_omp(K, queries, max_keys, self.k_choice, attention_bias)
         return indices
 
+    def fit_beta_for_indices(
+        self,
+        K: torch.Tensor,
+        queries: torch.Tensor,
+        selected_indices: List[int],
+        attention_bias: torch.Tensor = None,
+    ) -> torch.Tensor:
+        """Fit OMP/AM beta for one fixed, ordered key support."""
+        indices = [int(index) for index in selected_indices]
+        if not indices:
+            raise ValueError("selected_indices must contain at least one key")
+        if len(set(indices)) != len(indices):
+            raise ValueError("selected_indices must be unique")
+        if min(indices) < 0 or max(indices) >= K.shape[0]:
+            raise ValueError(
+                f"selected index outside valid range [0, {K.shape[0]}): {indices}"
+            )
+
+        _, beta, fitted_indices = self._select_keys_from_cached_order(
+            K,
+            queries,
+            len(indices),
+            indices,
+            attention_bias,
+        )
+        if fitted_indices != indices:
+            raise RuntimeError("OMP beta fitting changed the requested key order")
+        return beta
+
+    def compute_prefix_checkpoints(
+        self,
+        K: torch.Tensor,
+        queries: torch.Tensor,
+        budgets: List[int],
+        attention_bias: torch.Tensor = None,
+    ) -> Dict[int, Dict[str, object]]:
+        """
+        Run one OMP trajectory and snapshot keys/beta at exact prefix budgets.
+
+        A full NNLS solve is forced at every requested checkpoint, even when the
+        surrounding OMP configuration uses lazy NNLS updates.  Key-drop
+        refinement is deliberately rejected because it can invalidate an
+        already emitted prefix.
+        """
+        normalized = sorted({int(budget) for budget in budgets})
+        if not normalized or normalized != [int(budget) for budget in budgets]:
+            raise ValueError("budgets must be non-empty, strictly increasing, and unique")
+        if normalized[0] <= 0 or normalized[-1] > K.shape[0]:
+            raise ValueError(
+                f"budgets must lie in [1, {K.shape[0]}], got {normalized}"
+            )
+        if self.drop_key_beta_cutoff is not None:
+            raise ValueError(
+                "prefix checkpoints require drop_key_beta_cutoff=None so earlier "
+                "prefixes cannot be invalidated"
+            )
+
+        snapshots: Dict[int, Dict[str, object]] = {}
+        _, _, final_indices = self._select_keys_omp(
+            K,
+            queries,
+            normalized[-1],
+            self.k_choice,
+            attention_bias,
+            checkpoint_budgets=set(normalized),
+            checkpoint_output=snapshots,
+        )
+        missing = [budget for budget in normalized if budget not in snapshots]
+        if missing:
+            raise RuntimeError(f"OMP did not reach requested checkpoints: {missing}")
+        if snapshots[normalized[-1]]["indices"] != final_indices:
+            raise RuntimeError("final OMP checkpoint does not match final selection order")
+        return snapshots
+
     def _select_keys_from_cached_order(
         self,
         K: torch.Tensor,
@@ -482,6 +556,8 @@ class OMPCompaction(CompactionAlgorithm):
         t: int,
         k_choice: int = 1,
         attention_bias: torch.Tensor = None,
+        checkpoint_budgets=None,
+        checkpoint_output=None,
     ):
         """
         Greedy selection of t keys from K using an orthogonal-matching-pursuit-style
@@ -572,6 +648,12 @@ class OMPCompaction(CompactionAlgorithm):
                 # Count keys that are neither selected nor excluded
                 num_remaining = T - (mask_selected | mask_excluded).sum().item()
                 k_select = min(current_k_choice, num_remaining, t - i)  # Don't exceed remaining slots
+                if checkpoint_budgets:
+                    pending = [budget for budget in checkpoint_budgets if budget > i]
+                    if pending:
+                        # Do not let a multi-key selection step jump over a
+                        # requested beta checkpoint.
+                        k_select = min(k_select, min(pending) - i)
 
                 if k_select == 0:
                     # No more keys available - return what we have
@@ -624,6 +706,30 @@ class OMPCompaction(CompactionAlgorithm):
 
                 beta32[:i] = torch.log(B)
                 current = M @ B
+
+                if (
+                    checkpoint_budgets
+                    and i in checkpoint_budgets
+                    and checkpoint_output is not None
+                ):
+                    # A checkpoint beta is the exact NNLS solution for the
+                    # support available at this step, not a future beta prefix.
+                    B_checkpoint = self._nnls_pg(
+                        M,
+                        target,
+                        self.nnls_iters,
+                        self.nnls_lower_bound,
+                        self.nnls_upper_bound,
+                        debug=self.debug,
+                    )
+                    prev_B = B_checkpoint
+                    beta32[:i] = torch.log(B_checkpoint)
+                    current = M @ B_checkpoint
+                    checkpoint_output[i] = {
+                        "indices": selected_indices_tensor[:i].cpu().tolist(),
+                        "keys": K[selected_indices_tensor[:i]].detach().clone(),
+                        "beta": beta32[:i].to(dtype_param).detach().clone(),
+                    }
                 iteration += 1
 
             elif i == t and self.drop_key_beta_cutoff is not None:

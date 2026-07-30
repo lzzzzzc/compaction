@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Run the six-method, 5%/10% prefix-truncatable KV experiment."""
+"""Run selectable 5%/10% prefix-truncatable KV experiments."""
 
 from __future__ import annotations
 
@@ -23,10 +23,12 @@ import torch
 
 from compaction.algorithms.omp import OMPCompaction
 from compaction.analysis.dual_budget_kv import (
+    DEFAULT_METHOD_IDS,
+    METHOD_NAMES,
     DualBudgetConfig,
     DualBudgetProblem,
     TestQueryGroup,
-    run_six_method_experiment,
+    run_dual_budget_experiment,
 )
 from compaction.query_generation import QueryGenerator
 from evaluation.configs.utils import load_query_config
@@ -50,12 +52,35 @@ def _comma_ints(value: str) -> Tuple[int, ...]:
     return result
 
 
+def _comma_methods(value: str) -> Tuple[str, ...]:
+    result = tuple(part.strip().upper() for part in value.split(",") if part.strip())
+    if not result:
+        raise argparse.ArgumentTypeError("at least one method is required")
+    invalid = sorted(set(result) - set(METHOD_NAMES))
+    if invalid:
+        raise argparse.ArgumentTypeError(
+            f"unknown methods {invalid}; available methods are {sorted(METHOD_NAMES)}"
+        )
+    if len(set(result)) != len(result):
+        raise argparse.ArgumentTypeError("methods must not contain duplicates")
+    return result
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Evaluate six dual-budget AM-OMP variants on held-out question queries. "
+            "Evaluate selected dual-budget AM-OMP variants on held-out question queries. "
             "This reconstructs attention outputs; it does not run QA accuracy."
         )
+    )
+    parser.add_argument(
+        "--methods",
+        type=_comma_methods,
+        default=DEFAULT_METHOD_IDS,
+        help=(
+            "Comma-separated method IDs to run. Available: "
+            f"{','.join(METHOD_NAMES)}. Default: {','.join(DEFAULT_METHOD_IDS)}"
+        ),
     )
     parser.add_argument("--model-name", default="Qwen/Qwen3-4B")
     parser.add_argument("--dataset", default="quality", choices=("quality",))
@@ -390,6 +415,8 @@ def _build_gap_rows(article_rows: Sequence[Mapping]) -> Tuple[List[Dict], List[D
         "shared_beta_cost_high": (("M5", "high"), ("M3", "high")),
         "shared_value_cost_low": (("M6", "low"), ("M5", "low")),
         "shared_value_cost_high": (("M6", "high"), ("M5", "high")),
+        "shared_value_cost_independent_beta_low": (("M7", "low"), ("M3", "low")),
+        "shared_value_cost_independent_beta_high": (("M7", "high"), ("M3", "high")),
         "mvp_total_gap_low": (("M6", "low"), ("M1", "low")),
         "mvp_total_gap_high": (("M6", "high"), ("M2", "high")),
     }
@@ -453,6 +480,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise ValueError("start_article must be non-negative and n_articles positive")
     if not 0 < args.low_budget_ratio < args.high_budget_ratio <= 1:
         raise ValueError("budget ratios must satisfy 0 < low < high <= 1")
+    uses_joint_beta = bool(set(args.methods).intersection(("M5", "M6")))
+    if not uses_joint_beta:
+        print(
+            "Note: --joint-nnls-iters is unused because the selected methods "
+            "do not fit joint beta."
+        )
     if args.questions_per_article <= 0:
         raise ValueError("questions_per_article must be positive")
     if args.queries_per_kv_head <= 0:
@@ -645,7 +678,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             lambda_high=args.lambda_high,
                             joint_nnls_iters=args.joint_nnls_iters,
                         )
-                        result = run_six_method_experiment(problem, omp, config)
+                        result = run_dual_budget_experiment(
+                            problem, omp, config, args.methods
+                        )
                         for row in result.fit_records:
                             fit_records.append({**row, "fit_seed": fit_seed})
                         for row in result.test_records:
@@ -662,27 +697,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 **result.diagnostics,
                             }
                         )
+                        low_checkpoint = result.omp_checkpoints.get(
+                            "trajectory_low",
+                            result.omp_checkpoints.get("independent_low"),
+                        )
+                        high_checkpoint = result.omp_checkpoints.get(
+                            "trajectory_high",
+                            result.omp_checkpoints.get("independent_high"),
+                        )
+                        joint_checkpoint = result.omp_checkpoints.get("joint_beta")
                         checkpoint_metadata.append(
                             {
                                 "sample_id": article_id,
                                 "fit_seed": fit_seed,
                                 "layer_id": layer_id,
                                 "kv_head_id": kv_head_id,
-                                "low_indices": result.omp_checkpoints[
-                                    "trajectory_low"
-                                ]["indices"],
-                                "high_indices": result.omp_checkpoints[
-                                    "trajectory_high"
-                                ]["indices"],
-                                "low_beta": result.omp_checkpoints[
-                                    "trajectory_low"
-                                ]["beta"].tolist(),
-                                "high_beta": result.omp_checkpoints[
-                                    "trajectory_high"
-                                ]["beta"].tolist(),
-                                "joint_beta": result.omp_checkpoints[
-                                    "joint_beta"
-                                ]["beta"].tolist(),
+                                "low_indices": (
+                                    low_checkpoint["indices"]
+                                    if low_checkpoint is not None
+                                    else None
+                                ),
+                                "high_indices": (
+                                    high_checkpoint["indices"]
+                                    if high_checkpoint is not None
+                                    else None
+                                ),
+                                "low_beta": (
+                                    low_checkpoint["beta"].tolist()
+                                    if low_checkpoint is not None
+                                    else None
+                                ),
+                                "high_beta": (
+                                    high_checkpoint["beta"].tolist()
+                                    if high_checkpoint is not None
+                                    else None
+                                ),
+                                "joint_beta": (
+                                    joint_checkpoint["beta"].tolist()
+                                    if joint_checkpoint is not None
+                                    else None
+                                ),
                             }
                         )
                         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", article_id)
@@ -723,7 +777,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 "fit_seed": fit_seed,
                                 "layer_id": layer_id,
                                 "kv_head_id": kv_head_id,
-                                "phase": "six_method_fit",
+                                "phase": "dual_budget_fit",
                                 "error": f"{type(exc).__name__}: {exc}",
                             }
                         )
@@ -746,12 +800,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _write_csv(output_dir / "gap_summary.csv", gap_summary)
 
     run_config = {
-        "experiment": "six_method_dual_budget_kv",
+        "experiment": "dual_budget_kv",
         "claim_boundary": (
             "Held-out attention-output reconstruction only; no QA accuracy, "
             "perplexity, or compressed-decode validation."
         ),
         "arguments": vars(args),
+        "selected_methods": list(args.methods),
+        "unused_arguments": (
+            [] if uses_joint_beta else ["joint_nnls_iters"]
+        ),
         "device": device,
         "selected_layers": selected_layers,
         "selected_kv_heads": selected_heads,

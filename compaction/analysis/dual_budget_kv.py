@@ -1,4 +1,4 @@
-"""Six-method dual-budget experiment for prefix-truncatable compact KV."""
+"""Selectable dual-budget experiments for prefix-truncatable compact KV."""
 
 from __future__ import annotations
 
@@ -19,7 +19,10 @@ METHOD_NAMES = {
     "M4": "10pct_direct_truncation",
     "M5": "joint_beta_independent_value",
     "M6": "joint_beta_joint_value",
+    "M7": "per_budget_beta_joint_value",
 }
+
+DEFAULT_METHOD_IDS = ("M1", "M2", "M3", "M4", "M5", "M6")
 
 
 @dataclass(frozen=True)
@@ -137,7 +140,7 @@ class CompactCache:
 
 
 @dataclass
-class SixMethodResult:
+class DualBudgetResult:
     """Tensor artifacts and JSON-safe metrics for one fitting problem."""
 
     caches: Dict[Tuple[str, str], CompactCache]
@@ -145,6 +148,10 @@ class SixMethodResult:
     test_records: List[Dict]
     diagnostics: Dict
     omp_checkpoints: Dict
+
+
+# Backward-compatible type name for callers of the original six-method API.
+SixMethodResult = DualBudgetResult
 
 
 def _fp32(tensor: torch.Tensor, name: str) -> torch.Tensor:
@@ -382,12 +389,54 @@ def _fit_value(
     )
 
 
-def run_six_method_experiment(
+def _fit_joint_value(
+    design_low: torch.Tensor,
+    design_high: torch.Tensor,
+    y_fit: torch.Tensor,
+    config: DualBudgetConfig,
+) -> torch.Tensor:
+    stacked_design = torch.cat(
+        (
+            math.sqrt(config.lambda_low)
+            * pad_design(design_low, config.high_budget),
+            math.sqrt(config.lambda_high) * design_high,
+        ),
+        dim=0,
+    )
+    stacked_target = torch.cat(
+        (
+            math.sqrt(config.lambda_low) * y_fit,
+            math.sqrt(config.lambda_high) * y_fit,
+        ),
+        dim=0,
+    )
+    return solve_value_lsq(stacked_design, stacked_target, config.ridge)
+
+
+def _normalize_method_ids(method_ids: Optional[Sequence[str]]) -> Tuple[str, ...]:
+    requested = DEFAULT_METHOD_IDS if method_ids is None else tuple(method_ids)
+    if not requested:
+        raise ValueError("method_ids must contain at least one method")
+    normalized = tuple(str(method_id).upper() for method_id in requested)
+    invalid = sorted(set(normalized) - set(METHOD_NAMES))
+    if invalid:
+        raise ValueError(
+            f"unknown method_ids {invalid}; available methods are {sorted(METHOD_NAMES)}"
+        )
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("method_ids must not contain duplicates")
+    return normalized
+
+
+def run_dual_budget_experiment(
     problem: DualBudgetProblem,
     omp: OMPCompaction,
     config: DualBudgetConfig,
-) -> SixMethodResult:
-    """Fit M1--M6 without allowing Q_test to influence any fitted parameter."""
+    method_ids: Optional[Sequence[str]] = None,
+) -> DualBudgetResult:
+    """Fit selected methods without allowing Q_test to influence fitted parameters."""
+    requested = _normalize_method_ids(method_ids)
+    requested_set = set(requested)
     if config.high_budget > problem.full_k.shape[0]:
         raise ValueError("high budget exceeds the FullKV token count")
     if omp.drop_key_beta_cutoff is not None:
@@ -400,26 +449,36 @@ def run_six_method_experiment(
         problem.attention_bias_fit,
     )
 
-    independent_low = omp.compute_prefix_checkpoints(
-        problem.full_k,
-        problem.q_fit,
-        [config.low_budget],
-        problem.attention_bias_fit,
-    )[config.low_budget]
-    independent_high = omp.compute_prefix_checkpoints(
-        problem.full_k,
-        problem.q_fit,
-        [config.high_budget],
-        problem.attention_bias_fit,
-    )[config.high_budget]
-    trajectory = omp.compute_prefix_checkpoints(
-        problem.full_k,
-        problem.q_fit,
-        [config.low_budget, config.high_budget],
-        problem.attention_bias_fit,
-    )
-    low_checkpoint = trajectory[config.low_budget]
-    high_checkpoint = trajectory[config.high_budget]
+    independent_low = None
+    if "M1" in requested_set:
+        independent_low = omp.compute_prefix_checkpoints(
+            problem.full_k,
+            problem.q_fit,
+            [config.low_budget],
+            problem.attention_bias_fit,
+        )[config.low_budget]
+
+    independent_high = None
+    if requested_set.intersection(("M2", "M4")):
+        independent_high = omp.compute_prefix_checkpoints(
+            problem.full_k,
+            problem.q_fit,
+            [config.high_budget],
+            problem.attention_bias_fit,
+        )[config.high_budget]
+
+    trajectory = None
+    low_checkpoint = None
+    high_checkpoint = None
+    if requested_set.intersection(("M3", "M5", "M6", "M7")):
+        trajectory = omp.compute_prefix_checkpoints(
+            problem.full_k,
+            problem.q_fit,
+            [config.low_budget, config.high_budget],
+            problem.attention_bias_fit,
+        )
+        low_checkpoint = trajectory[config.low_budget]
+        high_checkpoint = trajectory[config.high_budget]
 
     def cache_from_checkpoint(
         method_id: str,
@@ -443,114 +502,151 @@ def run_six_method_experiment(
         )
 
     caches: Dict[Tuple[str, str], CompactCache] = {}
-    caches[("M1", "low")] = cache_from_checkpoint(
-        "M1", "low", independent_low, "independent_low_omp", "independent_low_lsq"
-    )
-    caches[("M2", "high")] = cache_from_checkpoint(
-        "M2", "high", independent_high, "independent_high_omp", "independent_high_lsq"
-    )
-    caches[("M3", "low")] = cache_from_checkpoint(
-        "M3", "low", low_checkpoint, "trajectory_low_checkpoint", "independent_low_lsq"
-    )
-    caches[("M3", "high")] = cache_from_checkpoint(
-        "M3", "high", high_checkpoint, "trajectory_high_checkpoint", "independent_high_lsq"
-    )
+    if "M1" in requested_set:
+        caches[("M1", "low")] = cache_from_checkpoint(
+            "M1", "low", independent_low, "independent_low_omp", "independent_low_lsq"
+        )
+    if "M2" in requested_set:
+        caches[("M2", "high")] = cache_from_checkpoint(
+            "M2", "high", independent_high, "independent_high_omp", "independent_high_lsq"
+        )
+    if "M3" in requested_set:
+        caches[("M3", "low")] = cache_from_checkpoint(
+            "M3", "low", low_checkpoint, "trajectory_low_checkpoint", "independent_low_lsq"
+        )
+        caches[("M3", "high")] = cache_from_checkpoint(
+            "M3", "high", high_checkpoint, "trajectory_high_checkpoint", "independent_high_lsq"
+        )
 
-    m2_high = caches[("M2", "high")]
-    caches[("M4", "high")] = CompactCache(
-        method_id="M4",
-        budget_label="high",
-        indices=list(m2_high.indices),
-        keys=m2_high.keys.clone(),
-        beta=m2_high.beta.clone(),
-        values=m2_high.values.clone(),
-        beta_source="independent_high_omp",
-        value_source="independent_high_lsq",
-    )
-    caches[("M4", "low")] = caches[("M4", "high")].prefix(
-        config.low_budget, "low"
-    )
-    caches[("M4", "low")].beta_source = "truncated_high_beta"
-    caches[("M4", "low")].value_source = "truncated_high_value"
+    if "M4" in requested_set:
+        if ("M2", "high") in caches:
+            m2_high = caches[("M2", "high")]
+            m4_high = CompactCache(
+                method_id="M4",
+                budget_label="high",
+                indices=list(m2_high.indices),
+                keys=m2_high.keys.clone(),
+                beta=m2_high.beta.clone(),
+                values=m2_high.values.clone(),
+                beta_source="independent_high_omp",
+                value_source="independent_high_lsq",
+            )
+        else:
+            m4_high = cache_from_checkpoint(
+                "M4",
+                "high",
+                independent_high,
+                "independent_high_omp",
+                "independent_high_lsq",
+            )
+        caches[("M4", "high")] = m4_high
+        caches[("M4", "low")] = m4_high.prefix(config.low_budget, "low")
+        caches[("M4", "low")].beta_source = "truncated_high_beta"
+        caches[("M4", "low")].value_source = "truncated_high_value"
 
-    ordered_indices = list(high_checkpoint["indices"])
-    ordered_keys = high_checkpoint["keys"].float()
-    joint_beta, joint_beta_diagnostics = solve_joint_beta(
-        omp, problem, ordered_indices, config
+    ordered_indices = (
+        list(high_checkpoint["indices"]) if high_checkpoint is not None else None
     )
-    joint_beta_low = joint_beta[: config.low_budget]
+    ordered_keys = (
+        high_checkpoint["keys"].float() if high_checkpoint is not None else None
+    )
+    joint_beta = None
+    joint_beta_diagnostics: Dict = {}
+    if requested_set.intersection(("M5", "M6")):
+        joint_beta, joint_beta_diagnostics = solve_joint_beta(
+            omp, problem, ordered_indices, config
+        )
+        joint_beta_low = joint_beta[: config.low_budget]
 
-    m5_low_value = _fit_value(
-        problem,
-        ordered_keys[: config.low_budget],
-        joint_beta_low,
-        y_fit,
-        config,
-    )
-    m5_high_value = _fit_value(
-        problem, ordered_keys, joint_beta, y_fit, config
-    )
-    caches[("M5", "low")] = CompactCache(
-        "M5",
-        "low",
-        ordered_indices[: config.low_budget],
-        ordered_keys[: config.low_budget].clone(),
-        joint_beta_low.clone(),
-        m5_low_value,
-        "joint_beta_prefix",
-        "independent_low_lsq",
-    )
-    caches[("M5", "high")] = CompactCache(
-        "M5",
-        "high",
-        ordered_indices,
-        ordered_keys.clone(),
-        joint_beta.clone(),
-        m5_high_value,
-        "joint_beta",
-        "independent_high_lsq",
-    )
+        if "M5" in requested_set:
+            m5_low_value = _fit_value(
+                problem,
+                ordered_keys[: config.low_budget],
+                joint_beta_low,
+                y_fit,
+                config,
+            )
+            m5_high_value = _fit_value(
+                problem, ordered_keys, joint_beta, y_fit, config
+            )
+            caches[("M5", "low")] = CompactCache(
+                "M5",
+                "low",
+                ordered_indices[: config.low_budget],
+                ordered_keys[: config.low_budget].clone(),
+                joint_beta_low.clone(),
+                m5_low_value,
+                "joint_beta_prefix",
+                "independent_low_lsq",
+            )
+            caches[("M5", "high")] = CompactCache(
+                "M5",
+                "high",
+                ordered_indices,
+                ordered_keys.clone(),
+                joint_beta.clone(),
+                m5_high_value,
+                "joint_beta",
+                "independent_high_lsq",
+            )
 
-    design_low = compact_design(
-        problem.q_fit, ordered_keys[: config.low_budget], joint_beta_low
-    )
-    design_high = compact_design(problem.q_fit, ordered_keys, joint_beta)
-    stacked_design = torch.cat(
-        (
-            math.sqrt(config.lambda_low)
-            * pad_design(design_low, config.high_budget),
-            math.sqrt(config.lambda_high) * design_high,
-        ),
-        dim=0,
-    )
-    stacked_target = torch.cat(
-        (
-            math.sqrt(config.lambda_low) * y_fit,
-            math.sqrt(config.lambda_high) * y_fit,
-        ),
-        dim=0,
-    )
-    joint_value = solve_value_lsq(stacked_design, stacked_target, config.ridge)
-    caches[("M6", "low")] = CompactCache(
-        "M6",
-        "low",
-        ordered_indices[: config.low_budget],
-        ordered_keys[: config.low_budget].clone(),
-        joint_beta_low.clone(),
-        joint_value[: config.low_budget].clone(),
-        "joint_beta_prefix",
-        "joint_value_prefix",
-    )
-    caches[("M6", "high")] = CompactCache(
-        "M6",
-        "high",
-        ordered_indices,
-        ordered_keys.clone(),
-        joint_beta.clone(),
-        joint_value,
-        "joint_beta",
-        "joint_value",
-    )
+        if "M6" in requested_set:
+            design_low = compact_design(
+                problem.q_fit, ordered_keys[: config.low_budget], joint_beta_low
+            )
+            design_high = compact_design(problem.q_fit, ordered_keys, joint_beta)
+            joint_value = _fit_joint_value(
+                design_low, design_high, y_fit, config
+            )
+            caches[("M6", "low")] = CompactCache(
+                "M6",
+                "low",
+                ordered_indices[: config.low_budget],
+                ordered_keys[: config.low_budget].clone(),
+                joint_beta_low.clone(),
+                joint_value[: config.low_budget].clone(),
+                "joint_beta_prefix",
+                "joint_value_prefix",
+            )
+            caches[("M6", "high")] = CompactCache(
+                "M6",
+                "high",
+                ordered_indices,
+                ordered_keys.clone(),
+                joint_beta.clone(),
+                joint_value,
+                "joint_beta",
+                "joint_value",
+            )
+
+    if "M7" in requested_set:
+        beta_low = low_checkpoint["beta"].float()
+        beta_high = high_checkpoint["beta"].float()
+        design_low = compact_design(
+            problem.q_fit, ordered_keys[: config.low_budget], beta_low
+        )
+        design_high = compact_design(problem.q_fit, ordered_keys, beta_high)
+        joint_value = _fit_joint_value(design_low, design_high, y_fit, config)
+        caches[("M7", "low")] = CompactCache(
+            "M7",
+            "low",
+            ordered_indices[: config.low_budget],
+            ordered_keys[: config.low_budget].clone(),
+            beta_low.clone(),
+            joint_value[: config.low_budget].clone(),
+            "trajectory_low_checkpoint",
+            "joint_value_independent_beta_prefix",
+        )
+        caches[("M7", "high")] = CompactCache(
+            "M7",
+            "high",
+            ordered_indices,
+            ordered_keys.clone(),
+            beta_high.clone(),
+            joint_value,
+            "trajectory_high_checkpoint",
+            "joint_value_independent_beta",
+        )
 
     fit_records = [
         _fit_record(problem, cache, y_fit, config.epsilon)
@@ -562,83 +658,102 @@ def run_six_method_experiment(
         for record in _test_records(problem, cache, config.epsilon)
     ]
 
-    beta_low = low_checkpoint["beta"].float()
-    beta_high_prefix = high_checkpoint["beta"][: config.low_budget].float()
-    low_keys = low_checkpoint["keys"].float()
-    low_logits = (
-        problem.q_fit @ low_keys.T / math.sqrt(low_keys.shape[1])
-    )
-    checkpoint_lse = torch.logsumexp(low_logits + beta_low, dim=1)
-    truncated_lse = torch.logsumexp(low_logits + beta_high_prefix, dim=1)
-    lse_delta = truncated_lse - checkpoint_lse
-    mass_relative_change = torch.abs(
-        torch.exp(lse_delta.clamp(min=-80.0, max=80.0)) - 1.0
-    )
-    diagnostics = {
-        **joint_beta_diagnostics,
-        "trajectory_prefix_is_exact": (
-            list(low_checkpoint["indices"])
-            == list(high_checkpoint["indices"])[: config.low_budget]
-        ),
-        "independent_low_matches_trajectory_low": (
+    diagnostics = dict(joint_beta_diagnostics)
+    if low_checkpoint is not None and high_checkpoint is not None:
+        beta_low = low_checkpoint["beta"].float()
+        beta_high_prefix = high_checkpoint["beta"][: config.low_budget].float()
+        low_keys = low_checkpoint["keys"].float()
+        low_logits = (
+            problem.q_fit @ low_keys.T / math.sqrt(low_keys.shape[1])
+        )
+        checkpoint_lse = torch.logsumexp(low_logits + beta_low, dim=1)
+        truncated_lse = torch.logsumexp(low_logits + beta_high_prefix, dim=1)
+        lse_delta = truncated_lse - checkpoint_lse
+        mass_relative_change = torch.abs(
+            torch.exp(lse_delta.clamp(min=-80.0, max=80.0)) - 1.0
+        )
+        diagnostics.update(
+            {
+                "trajectory_prefix_is_exact": (
+                    list(low_checkpoint["indices"])
+                    == list(high_checkpoint["indices"])[: config.low_budget]
+                ),
+                "checkpoint_beta_vs_high_prefix_l2": float(
+                    torch.linalg.vector_norm(beta_low - beta_high_prefix).item()
+                ),
+                "checkpoint_beta_vs_high_prefix_max_abs": float(
+                    (beta_low - beta_high_prefix).abs().max().item()
+                ),
+                "checkpoint_beta_vs_high_prefix_cosine": float(
+                    F.cosine_similarity(
+                        beta_low.unsqueeze(0), beta_high_prefix.unsqueeze(0), dim=1
+                    ).item()
+                ),
+                "checkpoint_vs_truncated_beta_mean_abs_lse_delta": float(
+                    lse_delta.abs().mean().item()
+                ),
+                "checkpoint_vs_truncated_beta_p90_abs_lse_delta": float(
+                    torch.quantile(lse_delta.abs(), 0.9).item()
+                ),
+                "checkpoint_vs_truncated_beta_mean_mass_relative_change": float(
+                    mass_relative_change.mean().item()
+                ),
+                "checkpoint_vs_truncated_beta_max_mass_relative_change": float(
+                    mass_relative_change.max().item()
+                ),
+            }
+        )
+    if independent_low is not None and low_checkpoint is not None:
+        diagnostics["independent_low_matches_trajectory_low"] = (
             list(independent_low["indices"]) == list(low_checkpoint["indices"])
-        ),
-        "independent_high_matches_trajectory_high": (
+        )
+    if independent_high is not None and high_checkpoint is not None:
+        diagnostics["independent_high_matches_trajectory_high"] = (
             list(independent_high["indices"]) == list(high_checkpoint["indices"])
-        ),
-        "checkpoint_beta_vs_high_prefix_l2": float(
-            torch.linalg.vector_norm(beta_low - beta_high_prefix).item()
-        ),
-        "checkpoint_beta_vs_high_prefix_max_abs": float(
-            (beta_low - beta_high_prefix).abs().max().item()
-        ),
-        "checkpoint_beta_vs_high_prefix_cosine": float(
-            F.cosine_similarity(
-                beta_low.unsqueeze(0), beta_high_prefix.unsqueeze(0), dim=1
-            ).item()
-        ),
-        "checkpoint_vs_truncated_beta_mean_abs_lse_delta": float(
-            lse_delta.abs().mean().item()
-        ),
-        "checkpoint_vs_truncated_beta_p90_abs_lse_delta": float(
-            torch.quantile(lse_delta.abs(), 0.9).item()
-        ),
-        "checkpoint_vs_truncated_beta_mean_mass_relative_change": float(
-            mass_relative_change.mean().item()
-        ),
-        "checkpoint_vs_truncated_beta_max_mass_relative_change": float(
-            mass_relative_change.max().item()
-        ),
-    }
-    checkpoint_records = {
-        "independent_low": {
+        )
+
+    checkpoint_records = {}
+    if independent_low is not None:
+        checkpoint_records["independent_low"] = {
             "indices": list(independent_low["indices"]),
             "beta": independent_low["beta"].float(),
-        },
-        "independent_high": {
+        }
+    if independent_high is not None:
+        checkpoint_records["independent_high"] = {
             "indices": list(independent_high["indices"]),
             "beta": independent_high["beta"].float(),
-        },
-        "trajectory_low": {
+        }
+    if low_checkpoint is not None and high_checkpoint is not None:
+        checkpoint_records["trajectory_low"] = {
             "indices": list(low_checkpoint["indices"]),
             "beta": low_checkpoint["beta"].float(),
-        },
-        "trajectory_high": {
+        }
+        checkpoint_records["trajectory_high"] = {
             "indices": list(high_checkpoint["indices"]),
             "beta": high_checkpoint["beta"].float(),
-        },
-        "joint_beta": {
+        }
+    if joint_beta is not None:
+        checkpoint_records["joint_beta"] = {
             "indices": ordered_indices,
             "beta": joint_beta,
-        },
-    }
-    return SixMethodResult(
+        }
+
+    return DualBudgetResult(
         caches=caches,
         fit_records=fit_records,
         test_records=test_records,
         diagnostics=diagnostics,
         omp_checkpoints=checkpoint_records,
     )
+
+
+def run_six_method_experiment(
+    problem: DualBudgetProblem,
+    omp: OMPCompaction,
+    config: DualBudgetConfig,
+) -> DualBudgetResult:
+    """Backward-compatible wrapper that fits the original M1--M6 suite."""
+    return run_dual_budget_experiment(problem, omp, config, DEFAULT_METHOD_IDS)
 
 
 def summarize_test_records(

@@ -6,6 +6,8 @@ import torch
 
 from compaction.algorithms.omp import OMPCompaction
 from compaction.analysis.dual_budget_kv import (
+    DEFAULT_METHOD_IDS,
+    ORIGINAL_SIX_METHOD_IDS,
     DualBudgetConfig,
     DualBudgetProblem,
     TestQueryGroup,
@@ -213,10 +215,59 @@ class DualBudgetKVTest(unittest.TestCase):
             )
         self.assertEqual(set(result.caches), {("M7", "low"), ("M7", "high")})
 
+    def test_m8_uses_high_beta_prefix_and_one_shared_maximum_value(self):
+        with patch(
+            "compaction.analysis.dual_budget_kv.solve_joint_beta",
+            side_effect=AssertionError("joint beta must not run for M8-only"),
+        ):
+            result = run_dual_budget_experiment(
+                self.problem, self.omp, self.config, ("M8",)
+            )
+
+        self.assertEqual(set(result.caches), {("M8", "low"), ("M8", "high")})
+        self.assertEqual(len(result.fit_records), 2)
+        self.assertEqual(len(result.test_records), 4)
+        self.assertNotIn("joint_beta", result.omp_checkpoints)
+        self.assertNotIn("trajectory_low", result.omp_checkpoints)
+
+        low = result.caches[("M8", "low")]
+        high = result.caches[("M8", "high")]
+        high_checkpoint = result.omp_checkpoints["trajectory_high"]
+        self.assertTrue(torch.equal(high.beta, high_checkpoint["beta"]))
+        self.assertTrue(torch.equal(low.beta, high.beta[: self.config.low_budget]))
+        self.assertTrue(torch.equal(low.values, high.values[: self.config.low_budget]))
+        self.assertEqual(low.beta_source, "trajectory_high_beta_prefix")
+        self.assertEqual(high.beta_source, "trajectory_high_checkpoint")
+        self.assertEqual(low.value_source, "joint_value_high_beta_prefix")
+        self.assertEqual(high.value_source, "joint_value_high_beta")
+
+        y_fit = teacher_output(self.q_fit, self.full_k, self.full_v)
+        x_low = compact_design(self.q_fit, low.keys, low.beta)
+        x_high = compact_design(self.q_fit, high.keys, high.beta)
+        stacked_design = torch.cat(
+            (
+                math.sqrt(self.config.lambda_low)
+                * pad_design(x_low, self.config.high_budget),
+                math.sqrt(self.config.lambda_high) * x_high,
+            ),
+            dim=0,
+        )
+        stacked_target = torch.cat(
+            (
+                math.sqrt(self.config.lambda_low) * y_fit,
+                math.sqrt(self.config.lambda_high) * y_fit,
+            ),
+            dim=0,
+        )
+        expected = solve_value_lsq(
+            stacked_design, stacked_target, self.config.ridge
+        )
+        self.assertTrue(torch.allclose(high.values, expected))
+
     def test_method_selection_rejects_unknown_and_duplicate_methods(self):
         with self.assertRaisesRegex(ValueError, "unknown method_ids"):
             run_dual_budget_experiment(
-                self.problem, self.omp, self.config, ("M8",)
+                self.problem, self.omp, self.config, ("M9",)
             )
         with self.assertRaisesRegex(ValueError, "must not contain duplicates"):
             run_dual_budget_experiment(
@@ -338,6 +389,18 @@ class FormatQuestionControlTest(unittest.TestCase):
 
 
 class DualBudgetRunnerTest(unittest.TestCase):
+    def test_cli_defaults_to_all_eight_methods(self):
+        args = build_parser().parse_args(["--output-dir", "logs/test"])
+        self.assertEqual(args.methods, DEFAULT_METHOD_IDS)
+        self.assertEqual(DEFAULT_METHOD_IDS, tuple(f"M{i}" for i in range(1, 9)))
+        self.assertEqual(ORIGINAL_SIX_METHOD_IDS, tuple(f"M{i}" for i in range(1, 7)))
+
+    def test_cli_accepts_m8_only(self):
+        args = build_parser().parse_args(
+            ["--methods", "M8", "--output-dir", "logs/test"]
+        )
+        self.assertEqual(args.methods, ("M8",))
+
     def test_cli_accepts_m7_only(self):
         args = build_parser().parse_args(
             ["--methods", "M7", "--output-dir", "logs/test"]
@@ -350,6 +413,19 @@ class DualBudgetRunnerTest(unittest.TestCase):
                 "sample_id": "a",
                 "fit_seed": 0,
                 "method_id": "M7",
+                "budget": budget,
+                "global_relative_frobenius_squared": value,
+            }
+            for budget, value in (("low", 0.2), ("high", 0.1))
+        ]
+        self.assertEqual(_build_gap_rows(article_rows), ([], []))
+
+    def test_m8_only_has_empty_gap_tables(self):
+        article_rows = [
+            {
+                "sample_id": "a",
+                "fit_seed": 0,
+                "method_id": "M8",
                 "budget": budget,
                 "global_relative_frobenius_squared": value,
             }
@@ -386,6 +462,55 @@ class DualBudgetRunnerTest(unittest.TestCase):
             {
                 "shared_value_cost_independent_beta_low",
                 "shared_value_cost_independent_beta_high",
+            },
+        )
+
+    def test_m8_reports_high_beta_prefix_and_total_gaps(self):
+        values = {
+            ("M1", "low"): 0.20,
+            ("M2", "high"): 0.10,
+            ("M6", "low"): 0.22,
+            ("M6", "high"): 0.16,
+            ("M7", "low"): 0.21,
+            ("M7", "high"): 0.14,
+            ("M8", "low"): 0.23,
+            ("M8", "high"): 0.12,
+        }
+        article_rows = [
+            {
+                "sample_id": "a",
+                "fit_seed": 0,
+                "method_id": method,
+                "budget": budget,
+                "global_relative_frobenius_squared": value,
+            }
+            for (method, budget), value in values.items()
+        ]
+        rows, summary = _build_gap_rows(article_rows)
+        indexed = {row["gap"]: row["value"] for row in rows}
+        self.assertAlmostEqual(
+            indexed["high_beta_prefix_cost_under_joint_value_low"], 0.02
+        )
+        self.assertAlmostEqual(
+            indexed["high_beta_prefix_cost_under_joint_value_high"], -0.02
+        )
+        self.assertAlmostEqual(
+            indexed["high_beta_anchor_delta_vs_joint_beta_low"], 0.01
+        )
+        self.assertAlmostEqual(
+            indexed["high_beta_anchor_delta_vs_joint_beta_high"], -0.04
+        )
+        self.assertAlmostEqual(indexed["m8_total_gap_low"], 0.03)
+        self.assertAlmostEqual(indexed["m8_total_gap_high"], 0.02)
+        self.assertEqual(
+            {row["gap"] for row in summary},
+            {
+                "high_beta_prefix_cost_under_joint_value_low",
+                "high_beta_prefix_cost_under_joint_value_high",
+                "high_beta_anchor_delta_vs_joint_beta_low",
+                "high_beta_anchor_delta_vs_joint_beta_high",
+                "m8_total_gap_low",
+                "m8_total_gap_high",
             },
         )
 

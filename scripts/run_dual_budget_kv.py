@@ -417,6 +417,24 @@ def _build_gap_rows(article_rows: Sequence[Mapping]) -> Tuple[List[Dict], List[D
         "shared_value_cost_high": (("M6", "high"), ("M5", "high")),
         "shared_value_cost_independent_beta_low": (("M7", "low"), ("M3", "low")),
         "shared_value_cost_independent_beta_high": (("M7", "high"), ("M3", "high")),
+        "high_beta_prefix_cost_under_joint_value_low": (
+            ("M8", "low"),
+            ("M7", "low"),
+        ),
+        "high_beta_prefix_cost_under_joint_value_high": (
+            ("M8", "high"),
+            ("M7", "high"),
+        ),
+        "high_beta_anchor_delta_vs_joint_beta_low": (
+            ("M8", "low"),
+            ("M6", "low"),
+        ),
+        "high_beta_anchor_delta_vs_joint_beta_high": (
+            ("M8", "high"),
+            ("M6", "high"),
+        ),
+        "m8_total_gap_low": (("M8", "low"), ("M1", "low")),
+        "m8_total_gap_high": (("M8", "high"), ("M2", "high")),
         "mvp_total_gap_low": (("M6", "low"), ("M1", "low")),
         "mvp_total_gap_high": (("M6", "high"), ("M2", "high")),
     }

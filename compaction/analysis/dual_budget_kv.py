@@ -20,9 +20,11 @@ METHOD_NAMES = {
     "M5": "joint_beta_independent_value",
     "M6": "joint_beta_joint_value",
     "M7": "per_budget_beta_joint_value",
+    "M8": "high_budget_beta_prefix_joint_value",
 }
 
-DEFAULT_METHOD_IDS = ("M1", "M2", "M3", "M4", "M5", "M6")
+ORIGINAL_SIX_METHOD_IDS = ("M1", "M2", "M3", "M4", "M5", "M6")
+DEFAULT_METHOD_IDS = ORIGINAL_SIX_METHOD_IDS + ("M7", "M8")
 
 
 @dataclass(frozen=True)
@@ -470,14 +472,20 @@ def run_dual_budget_experiment(
     trajectory = None
     low_checkpoint = None
     high_checkpoint = None
-    if requested_set.intersection(("M3", "M5", "M6", "M7")):
+    trajectory_methods = requested_set.intersection(("M3", "M5", "M6", "M7", "M8"))
+    if trajectory_methods:
+        trajectory_budgets = (
+            [config.low_budget, config.high_budget]
+            if trajectory_methods.intersection(("M3", "M5", "M6", "M7"))
+            else [config.high_budget]
+        )
         trajectory = omp.compute_prefix_checkpoints(
             problem.full_k,
             problem.q_fit,
-            [config.low_budget, config.high_budget],
+            trajectory_budgets,
             problem.attention_bias_fit,
         )
-        low_checkpoint = trajectory[config.low_budget]
+        low_checkpoint = trajectory.get(config.low_budget)
         high_checkpoint = trajectory[config.high_budget]
 
     def cache_from_checkpoint(
@@ -648,6 +656,35 @@ def run_dual_budget_experiment(
             "joint_value_independent_beta",
         )
 
+    if "M8" in requested_set:
+        beta_high = high_checkpoint["beta"].float()
+        beta_low = beta_high[: config.low_budget]
+        design_low = compact_design(
+            problem.q_fit, ordered_keys[: config.low_budget], beta_low
+        )
+        design_high = compact_design(problem.q_fit, ordered_keys, beta_high)
+        joint_value = _fit_joint_value(design_low, design_high, y_fit, config)
+        caches[("M8", "low")] = CompactCache(
+            "M8",
+            "low",
+            ordered_indices[: config.low_budget],
+            ordered_keys[: config.low_budget].clone(),
+            beta_low.clone(),
+            joint_value[: config.low_budget].clone(),
+            "trajectory_high_beta_prefix",
+            "joint_value_high_beta_prefix",
+        )
+        caches[("M8", "high")] = CompactCache(
+            "M8",
+            "high",
+            ordered_indices,
+            ordered_keys.clone(),
+            beta_high.clone(),
+            joint_value,
+            "trajectory_high_checkpoint",
+            "joint_value_high_beta",
+        )
+
     fit_records = [
         _fit_record(problem, cache, y_fit, config.epsilon)
         for cache in caches.values()
@@ -723,11 +760,12 @@ def run_dual_budget_experiment(
             "indices": list(independent_high["indices"]),
             "beta": independent_high["beta"].float(),
         }
-    if low_checkpoint is not None and high_checkpoint is not None:
+    if low_checkpoint is not None:
         checkpoint_records["trajectory_low"] = {
             "indices": list(low_checkpoint["indices"]),
             "beta": low_checkpoint["beta"].float(),
         }
+    if high_checkpoint is not None:
         checkpoint_records["trajectory_high"] = {
             "indices": list(high_checkpoint["indices"]),
             "beta": high_checkpoint["beta"].float(),
@@ -753,7 +791,9 @@ def run_six_method_experiment(
     config: DualBudgetConfig,
 ) -> DualBudgetResult:
     """Backward-compatible wrapper that fits the original M1--M6 suite."""
-    return run_dual_budget_experiment(problem, omp, config, DEFAULT_METHOD_IDS)
+    return run_dual_budget_experiment(
+        problem, omp, config, ORIGINAL_SIX_METHOD_IDS
+    )
 
 
 def summarize_test_records(

@@ -31,7 +31,7 @@ from evaluation.configs.utils import load_query_config
 from evaluation.datasets import load_dataset
 from evaluation.utils import extract_full_kv_cache, load_model_and_tokenizer
 from models.generate import get_sliding_layer_info
-from scripts.run_dual_budget_kv import (
+from scripts.run_multi_budget_kv import (
     _comma_ints,
     _dtype,
     _fork_seed,

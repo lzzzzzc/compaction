@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Run clamped-LSQ beta drift analysis over fixed-width OMP prefixes."""
+"""Run clamped-LSQ beta drift and maximum-beta prefix sharing analysis."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from compaction.analysis.beta_drift import (
     budget_checkpoints,
     classify_structure,
     run_beta_drift_analysis,
+    summarize_beta_sharing,
     summarize_low_rank,
 )
 from compaction.query_generation import QueryGenerator
@@ -122,6 +123,15 @@ BLOCK_FIELDS = (
     "block_std",
     "block_rms",
 )
+
+
+def _comma_floats(value: str) -> Tuple[float, ...]:
+    values = tuple(float(item.strip()) for item in value.split(",") if item.strip())
+    if not values:
+        raise argparse.ArgumentTypeError("expected at least one comma-separated ratio")
+    return values
+
+
 class _CsvSink:
     """Incremental CSV writer for the large per-key result tables."""
 
@@ -172,11 +182,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-budget", type=int, default=256)
     parser.add_argument("--max-budget", type=int, default=2048)
     parser.add_argument("--budget-step", type=int, default=256)
+    parser.add_argument(
+        "--budget-ratios",
+        type=_comma_floats,
+        default=None,
+        help=(
+            "Optional strictly increasing cache ratios. When supplied, ratio-derived "
+            "budgets replace min/max/step checkpoints."
+        ),
+    )
     parser.add_argument("--nnls-lower-bound", type=float, default=1e-12)
     parser.add_argument("--nnls-upper-bound", type=float, default=None)
     parser.add_argument("--noise-bootstrap-samples", type=int, default=4)
     parser.add_argument("--noise-bootstrap-queries", type=int, default=4096)
     parser.add_argument("--bootstrap-seed", type=int, default=0)
+    parser.add_argument("--sharing-bootstrap-samples", type=int, default=2000)
     parser.add_argument("--shift-threshold", type=float, default=0.90)
     parser.add_argument("--block-threshold", type=float, default=0.80)
     parser.add_argument("--low-rank-threshold", type=float, default=0.90)
@@ -200,6 +220,8 @@ def _validate_args(args) -> None:
         raise ValueError("start_article must be non-negative and n_articles positive")
     if args.queries_per_kv_head <= 0:
         raise ValueError("queries_per_kv_head must be positive")
+    if args.sharing_bootstrap_samples <= 0:
+        raise ValueError("sharing_bootstrap_samples must be positive")
 
 
 def _metadata(
@@ -301,6 +323,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         min_budget=args.min_budget,
         max_budget=args.max_budget,
         budget_step=args.budget_step,
+        budget_ratios=args.budget_ratios,
         nnls_lower_bound=args.nnls_lower_bound,
         nnls_upper_bound=args.nnls_upper_bound,
         noise_bootstrap_samples=args.noise_bootstrap_samples,
@@ -368,6 +391,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     summary_rows = []
     drift_vectors = []
+    sharing_rows = []
     failures = []
     sample_metadata = []
     with (
@@ -515,6 +539,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                     for row in result.drift_vectors
                                 ]
                             )
+                            if args.budget_ratios is not None:
+                                sharing_rows.extend(
+                                    [
+                                        {**metadata, **row}
+                                        for row in result.sharing_rows
+                                    ]
+                                )
                             sample_metadata.append(
                                 {
                                     **metadata,
@@ -555,18 +586,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _write_csv(output_dir / "beta_drift_summary.csv", summary_rows)
     _write_csv(output_dir / "beta_drift_lowrank.csv", low_rank_rows)
     _write_csv(output_dir / "beta_drift_overview.csv", _build_overview(summary_rows))
+    sharing_summary_rows = []
+    sharing_verdict = {}
+    if sharing_rows:
+        sharing_summary_rows, sharing_verdict = summarize_beta_sharing(
+            sharing_rows,
+            bootstrap_samples=args.sharing_bootstrap_samples,
+            bootstrap_seed=args.bootstrap_seed,
+        )
+        _write_csv(output_dir / "beta_sharing_records.csv", sharing_rows)
+        _write_csv(output_dir / "beta_sharing_summary.csv", sharing_summary_rows)
     _write_jsonl(output_dir / "sample_metadata.jsonl", sample_metadata)
     _write_jsonl(output_dir / "failures.jsonl", failures)
     run_config = {
-        "experiment": "clamped_lsq_beta_drift",
+        "experiment": (
+            "m8_max_beta_prefix_sharing"
+            if args.budget_ratios is not None
+            else "clamped_lsq_beta_drift"
+        ),
         "solver_mode": "clamped_lstsq",
         "claim_boundary": (
-            "Clamped-LSQ beta/mass trajectory diagnostics only. Results are not "
-            "converged NNLS/QP optima and do not validate Value fitting, QA, "
-            "perplexity, or compressed decode."
+            "Q_fit-only clamped-LSQ beta/mass diagnostics. Results are not "
+            "converged NNLS/QP optima and do not use Q_test or validate Value "
+            "fitting, QA, perplexity, or compressed decode."
         ),
         "arguments": vars(args),
         "beta_drift_config": config.__dict__,
+        "beta_sharing_verdict": sharing_verdict,
         "solver_definition": (
             "torch.linalg.lstsq(design, target, driver='gels') followed once by "
             "lower-bound and optional upper-bound clamping; no projected-gradient "

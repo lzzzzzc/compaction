@@ -22,6 +22,7 @@ class BetaDriftConfig:
     min_budget: int = 256
     max_budget: int = 2048
     budget_step: int = 256
+    budget_ratios: Optional[Tuple[float, ...]] = None
     nnls_lower_bound: float = 1e-12
     nnls_upper_bound: Optional[float] = None
     noise_bootstrap_samples: int = 4
@@ -49,6 +50,18 @@ class BetaDriftConfig:
             raise ValueError(f"configuration values must be positive: {invalid}")
         if self.max_budget < self.min_budget:
             raise ValueError("max_budget must be at least min_budget")
+        if self.budget_ratios is not None:
+            if len(self.budget_ratios) < 2:
+                raise ValueError("budget_ratios must contain at least two ratios")
+            if any(not 0 < ratio <= 1 for ratio in self.budget_ratios):
+                raise ValueError("budget_ratios must lie in (0, 1]")
+            if any(
+                current >= following
+                for current, following in zip(
+                    self.budget_ratios, self.budget_ratios[1:]
+                )
+            ):
+                raise ValueError("budget_ratios must be strictly increasing")
         if self.noise_bootstrap_samples < 0:
             raise ValueError("noise_bootstrap_samples must be non-negative")
         if self.nnls_upper_bound is not None:
@@ -97,14 +110,40 @@ class BetaDriftResult:
     block_rows: List[Dict] = field(default_factory=list)
     summary_rows: List[Dict] = field(default_factory=list)
     drift_vectors: List[Dict] = field(default_factory=list)
+    sharing_rows: List[Dict] = field(default_factory=list)
 
 
 def budget_checkpoints(token_count: int, config: BetaDriftConfig) -> Tuple[int, ...]:
-    """Return valid fixed-width checkpoints, capped by the available cache."""
+    """Return ratio-derived or fixed-width checkpoints for one cache."""
+    if config.budget_ratios is not None:
+        budgets = tuple(
+            max(1, int(round(int(token_count) * ratio)))
+            for ratio in config.budget_ratios
+        )
+        if any(
+            current >= following
+            for current, following in zip(budgets, budgets[1:])
+        ):
+            raise ValueError(
+                "budget ratios do not yield strictly increasing token budgets: "
+                f"token_count={token_count}, ratios={list(config.budget_ratios)}, "
+                f"budgets={list(budgets)}"
+            )
+        return budgets
     capped_max = min(int(token_count), config.max_budget)
     return tuple(
         range(config.min_budget, capped_max + 1, config.budget_step)
     )
+
+
+def _checkpoint_ratios(
+    token_count: int,
+    budgets: Sequence[int],
+    config: BetaDriftConfig,
+) -> Tuple[float, ...]:
+    if config.budget_ratios is not None:
+        return tuple(config.budget_ratios)
+    return tuple(float(budget) / float(token_count) for budget in budgets)
 
 
 def partition_system(
@@ -226,7 +265,8 @@ def _fit_checkpoint(
 def _percentile(values: torch.Tensor, q: float) -> float:
     if values.numel() == 0:
         return float("nan")
-    return float(torch.quantile(values.float(), q).item())
+    quantile_values = values if values.is_floating_point() else values.float()
+    return float(torch.quantile(quantile_values, q).item())
 
 
 def _noise_rms_p95(
@@ -548,6 +588,158 @@ def classify_structure(summary: Mapping, config: BetaDriftConfig) -> str:
     return "mixed_or_uncertain"
 
 
+def _normalized_mass_loss(
+    design: torch.Tensor,
+    weights: torch.Tensor,
+    target: torch.Tensor,
+    epsilon: float,
+) -> float:
+    residual = design.double() @ weights.double() - target.double()
+    denominator = target.double().square().sum().clamp_min(epsilon)
+    return float((residual.square().sum() / denominator).item())
+
+
+def analyze_beta_sharing(
+    checkpoints: Mapping[int, OracleCheckpoint],
+    exp_scores: torch.Tensor,
+    target: torch.Tensor,
+    token_count: int,
+    config: BetaDriftConfig,
+) -> List[Dict]:
+    """Compare every independently fitted prefix with the maximum-beta prefix."""
+    budgets = tuple(sorted(checkpoints))
+    if len(budgets) < 2:
+        raise ValueError("beta sharing requires at least two checkpoints")
+    ratios = _checkpoint_ratios(token_count, budgets, config)
+    if len(ratios) != len(budgets):
+        raise RuntimeError("budget ratio/checkpoint count mismatch")
+
+    anchor_budget = budgets[-1]
+    anchor_ratio = ratios[-1]
+    anchor = checkpoints[anchor_budget]
+    all_anchor_indices = torch.as_tensor(
+        anchor.indices, device=exp_scores.device, dtype=torch.long
+    )
+    anchor_design = exp_scores.index_select(1, all_anchor_indices)
+    rows = []
+    for budget, ratio in zip(budgets, ratios):
+        reference = checkpoints[budget]
+        support_prefix_equal = reference.indices == anchor.indices[:budget]
+        if not support_prefix_equal:
+            raise ValueError(
+                "maximum-budget support is not an exact prefix at "
+                f"budget {budget}"
+            )
+        if not bool(torch.isfinite(reference.beta).all().item()):
+            raise ValueError(f"reference beta is non-finite at budget {budget}")
+        shared_beta = anchor.beta[:budget]
+        shared_weights = anchor.weights[:budget]
+        if not bool(torch.isfinite(shared_beta).all().item()):
+            raise ValueError(f"shared beta is non-finite at budget {budget}")
+
+        design = anchor_design[:, :budget]
+        reference_loss = _normalized_mass_loss(
+            design, reference.weights, target, config.epsilon
+        )
+        if budget == anchor_budget:
+            shared_loss = reference_loss
+        else:
+            shared_loss = _normalized_mass_loss(
+                design, shared_weights, target, config.epsilon
+            )
+        sharing_gap = shared_loss - reference_loss
+
+        reference_clamped = reference.lower_clamped | reference.upper_clamped
+        shared_clamped = (
+            anchor.lower_clamped[:budget] | anchor.upper_clamped[:budget]
+        )
+        combined_clamped = reference_clamped | shared_clamped
+        reference_active = ~reference_clamped
+        shared_active = ~shared_clamped
+        retained = reference_active & shared_active
+        active_union = reference_active | shared_active
+        active_transition = reference_active ^ shared_active
+        reference_active_count = int(reference_active.sum().item())
+        retained_count = int(retained.sum().item())
+        union_count = int(active_union.sum().item())
+        active_retention = (
+            retained_count / reference_active_count
+            if reference_active_count
+            else (1.0 if not bool(shared_active.any().item()) else 0.0)
+        )
+        active_jaccard = retained_count / union_count if union_count else 1.0
+
+        delta_beta = shared_beta.float() - reference.beta.float()
+        centered_delta = delta_beta - delta_beta.mean()
+        delta_weight = shared_weights.float() - reference.weights.float()
+        reference_weight_norm = reference.weights.float().norm().clamp_min(
+            config.epsilon
+        )
+        combined_clamped_fraction = float(
+            combined_clamped.float().mean().item()
+        )
+        active_transition_count = int(active_transition.sum().item())
+        clamp_dominated = (
+            combined_clamped_fraction > config.boundary_fraction_threshold
+        )
+        rows.append(
+            {
+                "budget_ratio": float(ratio),
+                "budget": budget,
+                "anchor_budget_ratio": float(anchor_ratio),
+                "anchor_budget": anchor_budget,
+                "is_anchor": budget == anchor_budget,
+                "support_prefix_equal": support_prefix_equal,
+                "beta_source": "maximum_budget_prefix",
+                "reference_loss": reference_loss,
+                "shared_loss": shared_loss,
+                "sharing_gap": sharing_gap,
+                "sharing_gap_relative_to_reference": (
+                    sharing_gap / max(reference_loss, config.epsilon)
+                ),
+                "beta_delta_l2": float(delta_beta.norm().item()),
+                "beta_delta_centered_rms": float(
+                    (centered_delta.norm() / math.sqrt(budget)).item()
+                ),
+                "weight_delta_l2": float(delta_weight.norm().item()),
+                "weight_delta_relative_l2": float(
+                    (delta_weight.norm() / reference_weight_norm).item()
+                ),
+                "reference_lower_clamped_fraction": float(
+                    reference.lower_clamped.float().mean().item()
+                ),
+                "reference_upper_clamped_fraction": float(
+                    reference.upper_clamped.float().mean().item()
+                ),
+                "shared_lower_clamped_fraction": float(
+                    anchor.lower_clamped[:budget].float().mean().item()
+                ),
+                "shared_upper_clamped_fraction": float(
+                    anchor.upper_clamped[:budget].float().mean().item()
+                ),
+                "combined_clamped_fraction": combined_clamped_fraction,
+                "clamp_dominated": clamp_dominated,
+                "reference_active_count": reference_active_count,
+                "shared_active_count": int(shared_active.sum().item()),
+                "active_retained_count": retained_count,
+                "active_retention": active_retention,
+                "active_jaccard": active_jaccard,
+                "active_transition_count": active_transition_count,
+                "active_transition_fraction": (
+                    active_transition_count / float(budget)
+                ),
+                "active_set_changed": active_transition_count > 0,
+                "boundary_transition": (
+                    clamp_dominated or active_transition_count > 0
+                ),
+                "reference_solver_mode": reference.solver_diagnostics[
+                    "solver_mode"
+                ],
+            }
+        )
+    return rows
+
+
 def run_beta_drift_analysis(
     problem: BetaMassProblem,
     selection_omp,
@@ -566,6 +758,11 @@ def run_beta_drift_analysis(
         raise ValueError(
             f"need at least two checkpoints; token_count={problem.full_k.shape[0]}, "
             f"budgets={list(budgets)}"
+        )
+    if problem.q_fit.shape[0] < budgets[-1]:
+        raise ValueError(
+            f"q_fit has {problem.q_fit.shape[0]} queries but maximum budget is "
+            f"{budgets[-1]}"
         )
     report(f"selecting OMP order up to budget {budgets[-1]}")
     selection_order = selection_omp.get_full_selection_order(
@@ -624,6 +821,17 @@ def run_beta_drift_analysis(
         checkpoint_rows=checkpoint_rows,
         budget_summary_rows=budget_summary_rows,
     )
+    report("evaluating maximum-beta prefix sharing")
+    result.sharing_rows.extend(
+        analyze_beta_sharing(
+            checkpoints,
+            exp_scores,
+            target,
+            problem.full_k.shape[0],
+            config,
+        )
+    )
+    report("maximum-beta prefix sharing complete")
     report(f"analyzing {len(budgets) - 1} adjacent budget transitions")
     for transition_index, (m_r, m_next) in enumerate(zip(budgets, budgets[1:])):
         current = checkpoints[m_r]
@@ -818,3 +1026,192 @@ def summarize_low_rank(
         output.append(output_row)
         lookup[(m_r, m_next)] = output_row
     return output, lookup
+
+
+def _cluster_bootstrap_means(
+    rows: Sequence[Mapping],
+    samples: int,
+    seed: int,
+) -> torch.Tensor:
+    if samples <= 0 or not rows:
+        return torch.empty(0, dtype=torch.float64)
+    grouped: Dict[str, List[float]] = {}
+    for row in rows:
+        grouped.setdefault(str(row["sample_id"]), []).append(
+            float(row["sharing_gap"])
+        )
+    clusters = [
+        torch.tensor(grouped[article], dtype=torch.float64)
+        for article in sorted(grouped)
+    ]
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(seed)
+    means = []
+    for _ in range(samples):
+        selected = torch.randint(
+            len(clusters),
+            (len(clusters),),
+            generator=generator,
+        )
+        values = torch.cat([clusters[int(index)] for index in selected])
+        means.append(values.mean())
+    return torch.stack(means)
+
+
+def summarize_beta_sharing(
+    rows: Sequence[Mapping],
+    *,
+    bootstrap_samples: int = 2000,
+    bootstrap_seed: int = 0,
+    negative_tolerance: float = 1e-10,
+    boundary_gap_threshold: float = 0.80,
+) -> Tuple[List[Dict], Dict]:
+    """Aggregate Sharing Gap with article-clustered Bootstrap intervals."""
+    if bootstrap_samples <= 0:
+        raise ValueError("bootstrap_samples must be positive")
+    if negative_tolerance < 0:
+        raise ValueError("negative_tolerance must be non-negative")
+    if not 0 <= boundary_gap_threshold <= 1:
+        raise ValueError("boundary_gap_threshold must lie in [0, 1]")
+
+    grouped: Dict[float, List[Mapping]] = {}
+    for row in rows:
+        grouped.setdefault(float(row["budget_ratio"]), []).append(row)
+    output = []
+    for group_index, (ratio, group) in enumerate(sorted(grouped.items())):
+        finite = [
+            row for row in group if math.isfinite(float(row["sharing_gap"]))
+        ]
+        if not finite:
+            continue
+        gaps = torch.tensor(
+            [float(row["sharing_gap"]) for row in finite], dtype=torch.float64
+        )
+        mean_gap = float(gaps.mean().item())
+        bootstrap = _cluster_bootstrap_means(
+            finite,
+            bootstrap_samples,
+            bootstrap_seed + group_index,
+        )
+        ci_low = _percentile(bootstrap, 0.025)
+        ci_high = _percentile(bootstrap, 0.975)
+        bootstrap_noise_p95 = _percentile(
+            (bootstrap - mean_gap).abs(), 0.95
+        )
+        article_count = len({str(row["sample_id"]) for row in finite})
+        significant = bool(
+            article_count >= 2 and math.isfinite(ci_low) and ci_low > 0.0
+        )
+        positive_gap = gaps.clamp_min(0.0)
+        positive_total = float(positive_gap.sum().item())
+        boundary_positive = sum(
+            max(0.0, float(row["sharing_gap"]))
+            for row in finite
+            if bool(row["boundary_transition"])
+        )
+        boundary_gap_fraction = (
+            boundary_positive / positive_total if positive_total > 0 else 0.0
+        )
+        output.append(
+            {
+                "budget_ratio": ratio,
+                "budget_min": min(int(row["budget"]) for row in finite),
+                "budget_max": max(int(row["budget"]) for row in finite),
+                "is_anchor": all(bool(row["is_anchor"]) for row in finite),
+                "n_records": len(finite),
+                "n_articles": article_count,
+                "sharing_gap_mean": mean_gap,
+                "sharing_gap_median": _percentile(gaps, 0.50),
+                "sharing_gap_p90": _percentile(gaps, 0.90),
+                "sharing_gap_p95": _percentile(gaps, 0.95),
+                "sharing_gap_ci95_low": ci_low,
+                "sharing_gap_ci95_high": ci_high,
+                "bootstrap_noise_p95": bootstrap_noise_p95,
+                "significantly_above_bootstrap_noise": significant,
+                "budget_status": (
+                    "insufficient_article_clusters"
+                    if article_count < 2
+                    else (
+                        "significantly_above_noise"
+                        if significant
+                        else "within_bootstrap_noise"
+                    )
+                ),
+                "negative_gap_count": int(
+                    (gaps < -negative_tolerance).sum().item()
+                ),
+                "clamp_dominated_fraction": sum(
+                    bool(row["clamp_dominated"]) for row in finite
+                )
+                / len(finite),
+                "active_set_changed_fraction": sum(
+                    bool(row["active_set_changed"]) for row in finite
+                )
+                / len(finite),
+                "boundary_transition_fraction": sum(
+                    bool(row["boundary_transition"]) for row in finite
+                )
+                / len(finite),
+                "boundary_gap_fraction": boundary_gap_fraction,
+                "bootstrap_samples": bootstrap_samples,
+            }
+        )
+
+    lower = [row for row in output if not row["is_anchor"]]
+    anchor = [row for row in output if row["is_anchor"]]
+    total_records = sum(int(row["n_records"]) for row in output)
+    total_negative = sum(int(row["negative_gap_count"]) for row in output)
+    anchor_anomaly = (
+        len(anchor) != 1
+        or abs(float(anchor[0]["sharing_gap_mean"])) > negative_tolerance
+        or total_negative > 0.05 * max(1, total_records)
+    )
+    all_lower_within_noise = bool(lower) and all(
+        int(row["n_articles"]) >= 2
+        and not bool(row["significantly_above_bootstrap_noise"])
+        for row in lower
+    )
+    ordered = sorted(output, key=lambda row: float(row["budget_ratio"]))
+    systematic_truncation = bool(lower) and any(
+        bool(row["significantly_above_bootstrap_noise"]) for row in lower
+    ) and all(
+        float(current["sharing_gap_mean"])
+        + max(
+            float(current["bootstrap_noise_p95"]),
+            float(following["bootstrap_noise_p95"]),
+            negative_tolerance,
+        )
+        >= float(following["sharing_gap_mean"])
+        for current, following in zip(ordered, ordered[1:])
+    )
+    significant_lower = [
+        row
+        for row in lower
+        if bool(row["significantly_above_bootstrap_noise"])
+    ]
+    boundary_dominated = bool(significant_lower) and all(
+        float(row["boundary_gap_fraction"]) >= boundary_gap_threshold
+        for row in significant_lower
+    )
+    if anchor_anomaly:
+        verdict = "solver_or_implementation_anomaly"
+    elif all_lower_within_noise:
+        verdict = "approximate_budget_invariance"
+    elif boundary_dominated:
+        verdict = "boundary_transition_dominated"
+    elif systematic_truncation:
+        verdict = "systematic_truncation_gap"
+    else:
+        verdict = "mixed_or_inconclusive"
+    verdict_row = {
+        "experiment_verdict": verdict,
+        "anchor_anomaly": anchor_anomaly,
+        "all_lower_budgets_within_noise": all_lower_within_noise,
+        "systematic_truncation_gap": systematic_truncation,
+        "boundary_transition_dominated": boundary_dominated,
+        "negative_gap_fraction": total_negative / max(1, total_records),
+        "boundary_gap_threshold": boundary_gap_threshold,
+    }
+    for row in output:
+        row.update(verdict_row)
+    return output, verdict_row

@@ -6,3 +6,5 @@ __pycache__/
 data/reference_answers_cache/*ruler*
 data/longbenchv2_cache.jsonl
 *.out
+.agents/
+.idea_spark_runs/

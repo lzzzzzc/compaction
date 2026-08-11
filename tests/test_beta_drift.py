@@ -8,11 +8,13 @@ from compaction.analysis.beta_drift import (
     BetaDriftConfig,
     BetaMassProblem,
     OracleCheckpoint,
+    analyze_beta_sharing,
     analyze_drift_vector,
     budget_checkpoints,
     classify_structure,
     run_beta_drift_analysis,
     solve_clamped_lstsq,
+    summarize_beta_sharing,
     summarize_low_rank,
 )
 from scripts.run_beta_drift import (
@@ -165,6 +167,28 @@ class BetaDriftMetricTest(unittest.TestCase):
     def test_budget_checkpoints_cap_at_available_tokens(self):
         self.assertEqual(budget_checkpoints(7, self.config), (2, 4, 6))
         self.assertEqual(budget_checkpoints(1, self.config), ())
+
+    def test_ratio_budgets_match_m8_rounding(self):
+        config = BetaDriftConfig(
+            budget_ratios=(0.05, 0.0625, 0.075, 0.0875, 0.10),
+            noise_bootstrap_samples=0,
+        )
+        self.assertEqual(
+            budget_checkpoints(4096, config),
+            (205, 256, 307, 358, 410),
+        )
+
+    def test_ratio_budgets_reject_rounding_collisions(self):
+        config = BetaDriftConfig(
+            budget_ratios=(0.05, 0.0625, 0.075, 0.0875, 0.10),
+            noise_bootstrap_samples=0,
+        )
+        with self.assertRaisesRegex(ValueError, "strictly increasing token budgets"):
+            budget_checkpoints(10, config)
+
+    def test_ratio_configuration_must_be_strictly_increasing(self):
+        with self.assertRaisesRegex(ValueError, "strictly increasing"):
+            BetaDriftConfig(budget_ratios=(0.10, 0.05))
 
     def test_zero_drift_is_no_change(self):
         current = _checkpoint(2, [0.2, -0.1])
@@ -351,9 +375,15 @@ class BetaDriftEndToEndTest(unittest.TestCase):
             progressive_schedule=None,
         )
         progress_messages = []
-        result = run_beta_drift_analysis(
-            problem, omp, config, progress=progress_messages.append
-        )
+        with mock.patch.object(
+            omp,
+            "get_full_selection_order",
+            wraps=omp.get_full_selection_order,
+        ) as selection:
+            result = run_beta_drift_analysis(
+                problem, omp, config, progress=progress_messages.append
+            )
+        selection.assert_called_once()
         self.assertEqual(set(result.checkpoints), {2, 4})
         self.assertEqual(
             result.checkpoints[2].indices,
@@ -362,11 +392,73 @@ class BetaDriftEndToEndTest(unittest.TestCase):
         self.assertFalse(hasattr(result.checkpoints[2], "values"))
         self.assertEqual(len(result.budget_summary_rows), 2)
         self.assertEqual(len(result.summary_rows), 1)
+        self.assertEqual(len(result.sharing_rows), 2)
+        anchor = next(row for row in result.sharing_rows if row["is_anchor"])
+        self.assertEqual(anchor["sharing_gap"], 0.0)
+        self.assertEqual(anchor["beta_delta_l2"], 0.0)
         self.assertEqual(len(result.drift_value_rows), 2)
         self.assertEqual(progress_messages[0], "selecting OMP order up to budget 4")
         self.assertIn("budget 2 complete (1/2)", progress_messages)
         self.assertIn("transition 2->4 complete (1/1)", progress_messages)
         self.assertEqual(progress_messages[-1], "beta trajectory complete")
+
+    def test_sharing_uses_maximum_beta_prefix_without_values(self):
+        config = BetaDriftConfig(
+            block_size=1,
+            budget_ratios=(0.5, 1.0),
+            noise_bootstrap_samples=0,
+        )
+        reference = _checkpoint(1, [math_log(1.0)])
+        anchor = _checkpoint(2, [math_log(2.0), math_log(1.0)])
+        rows = analyze_beta_sharing(
+            {1: reference, 2: anchor},
+            torch.eye(2),
+            torch.ones(2),
+            token_count=2,
+            config=config,
+        )
+        low, high = rows
+        self.assertAlmostEqual(low["reference_loss"], 0.5)
+        self.assertAlmostEqual(low["shared_loss"], 1.0)
+        self.assertAlmostEqual(low["sharing_gap"], 0.5)
+        self.assertEqual(high["sharing_gap"], 0.0)
+        self.assertEqual(low["beta_source"], "maximum_budget_prefix")
+
+    def test_sharing_rejects_non_prefix_support(self):
+        config = BetaDriftConfig(
+            block_size=1,
+            budget_ratios=(0.5, 1.0),
+            noise_bootstrap_samples=0,
+        )
+        reference = _checkpoint(1, [0.0], indices=[1])
+        anchor = _checkpoint(2, [0.0, 0.0], indices=[0, 1])
+        with self.assertRaisesRegex(ValueError, "not an exact prefix"):
+            analyze_beta_sharing(
+                {1: reference, 2: anchor},
+                torch.eye(2),
+                torch.ones(2),
+                token_count=2,
+                config=config,
+            )
+
+    def test_analysis_rejects_too_few_qfit_rows_for_anchor(self):
+        problem = BetaMassProblem(
+            sample_id="small",
+            layer_id=0,
+            kv_head_id=0,
+            full_k=torch.eye(4),
+            q_fit=torch.eye(3, 4),
+        )
+        config = BetaDriftConfig(
+            block_size=1,
+            min_budget=2,
+            max_budget=4,
+            budget_step=2,
+            noise_bootstrap_samples=0,
+        )
+        omp = OMPCompaction(nnls_iters=0)
+        with self.assertRaisesRegex(ValueError, "q_fit has 3 queries"):
+            run_beta_drift_analysis(problem, omp, config)
 
     def test_nonzero_omp_iterations_are_rejected(self):
         problem = BetaMassProblem(
@@ -397,10 +489,26 @@ class BetaDriftRunnerTest(unittest.TestCase):
         self.assertEqual(args.budget_step, 256)
         self.assertEqual(args.query_config, "repeat")
         self.assertEqual(args.queries_per_kv_head, 50000)
+        self.assertIsNone(args.budget_ratios)
+        self.assertEqual(args.sharing_bootstrap_samples, 2000)
         self.assertFalse(hasattr(args, "oracle_max_iters"))
         self.assertFalse(hasattr(args, "oracle_tolerance"))
         self.assertFalse(hasattr(args, "questions_per_article"))
         self.assertFalse(hasattr(args, "selection_nnls_iters"))
+
+    def test_cli_accepts_five_ratio_sharing_experiment(self):
+        args = build_parser().parse_args(
+            [
+                "--budget-ratios",
+                "0.05,0.0625,0.075,0.0875,0.10",
+                "--output-dir",
+                "logs/test",
+            ]
+        )
+        self.assertEqual(
+            args.budget_ratios,
+            (0.05, 0.0625, 0.075, 0.0875, 0.10),
+        )
 
     def test_output_schemas_expose_clamp_and_transition_fields(self):
         self.assertIn("raw_lstsq_weight", CHECKPOINT_FIELDS)
@@ -440,6 +548,98 @@ class BetaDriftRunnerTest(unittest.TestCase):
         self.assertEqual(overall["no_change_fraction"], 0.5)
         self.assertAlmostEqual(overall["drift_rms_p10"], 1.2)
         self.assertEqual(overall["residual_worsened_count"], 0)
+
+    def test_sharing_summary_bootstraps_articles_and_is_reproducible(self):
+        rows = []
+        for article, gap in (("a", 1.0), ("b", 2.0), ("c", 3.0)):
+            for head in range(2):
+                rows.append(
+                    {
+                        "sample_id": article,
+                        "kv_head_id": head,
+                        "budget_ratio": 0.05,
+                        "budget": 5,
+                        "is_anchor": False,
+                        "sharing_gap": gap,
+                        "clamp_dominated": False,
+                        "active_set_changed": False,
+                        "boundary_transition": False,
+                    }
+                )
+            rows.append(
+                {
+                    "sample_id": article,
+                    "kv_head_id": 0,
+                    "budget_ratio": 0.10,
+                    "budget": 10,
+                    "is_anchor": True,
+                    "sharing_gap": 0.0,
+                    "clamp_dominated": False,
+                    "active_set_changed": False,
+                    "boundary_transition": False,
+                }
+            )
+        first, first_verdict = summarize_beta_sharing(
+            rows, bootstrap_samples=100, bootstrap_seed=7
+        )
+        second, second_verdict = summarize_beta_sharing(
+            rows, bootstrap_samples=100, bootstrap_seed=7
+        )
+        self.assertEqual(first, second)
+        self.assertEqual(first_verdict, second_verdict)
+        low = next(row for row in first if row["budget_ratio"] == 0.05)
+        self.assertEqual(low["n_articles"], 3)
+        self.assertTrue(low["significantly_above_bootstrap_noise"])
+        self.assertEqual(
+            first_verdict["experiment_verdict"], "systematic_truncation_gap"
+        )
+
+    def test_zero_sharing_gap_is_classified_as_budget_invariant(self):
+        rows = [
+            {
+                "sample_id": article,
+                "budget_ratio": ratio,
+                "budget": int(ratio * 100),
+                "is_anchor": ratio == 0.10,
+                "sharing_gap": 0.0,
+                "clamp_dominated": False,
+                "active_set_changed": False,
+                "boundary_transition": False,
+            }
+            for article in ("a", "b")
+            for ratio in (0.05, 0.0625, 0.075, 0.0875, 0.10)
+        ]
+        summary, verdict = summarize_beta_sharing(
+            rows, bootstrap_samples=20, bootstrap_seed=0
+        )
+        self.assertEqual(len(summary), 5)
+        self.assertEqual(
+            verdict["experiment_verdict"], "approximate_budget_invariance"
+        )
+
+    def test_boundary_samples_take_precedence_over_systematic_gap(self):
+        rows = [
+            {
+                "sample_id": article,
+                "budget_ratio": ratio,
+                "budget": int(ratio * 100),
+                "is_anchor": ratio == 0.10,
+                "sharing_gap": 0.0 if ratio == 0.10 else 0.10 - ratio,
+                "clamp_dominated": ratio != 0.10,
+                "active_set_changed": ratio != 0.10,
+                "boundary_transition": ratio != 0.10,
+            }
+            for article in ("a", "b", "c")
+            for ratio in (0.05, 0.075, 0.10)
+        ]
+        summary, verdict = summarize_beta_sharing(
+            rows, bootstrap_samples=20, bootstrap_seed=0
+        )
+        lower = [row for row in summary if not row["is_anchor"]]
+        self.assertTrue(all(row["boundary_gap_fraction"] == 1.0 for row in lower))
+        self.assertEqual(
+            verdict["experiment_verdict"], "boundary_transition_dominated"
+        )
 
 
 if __name__ == "__main__":

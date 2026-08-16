@@ -58,6 +58,26 @@ def get_generation_params(model) -> Dict[str, Optional[float]]:
     }
 
 
+def _sampling_generation_kwargs(
+    do_sample: bool,
+    temperature: Optional[float],
+    top_k: Optional[int],
+    top_p: Optional[float],
+) -> Dict[str, Any]:
+    """Return generation kwargs without sampling-only fields in greedy mode."""
+
+    kwargs: Dict[str, Any] = {"do_sample": do_sample}
+    if do_sample:
+        kwargs.update(
+            {
+                "temperature": temperature,
+                "top_k": top_k,
+                "top_p": top_p,
+            }
+        )
+    return kwargs
+
+
 @torch.inference_mode()
 def chunked_prefill(
     model,
@@ -337,6 +357,7 @@ def generate_with_compacted_cache(
     original_seq_len: Optional[int] = None,
     stop_strings: Optional[List[str]] = None,
     return_cache: bool = False,
+    do_sample: bool = True,
 ):
     """
     Generator that:
@@ -354,6 +375,9 @@ def generate_with_compacted_cache(
         List of strings that should stop generation when encountered.
     return_cache : bool, optional
         If True, also return the updated cache after generation.
+    do_sample : bool, optional
+        Whether to sample during generation. Defaults to True for backward
+        compatibility. When False, sampling-only parameters are omitted.
 
     Returns
     -------
@@ -431,10 +455,7 @@ def generate_with_compacted_cache(
         "past_key_values": cache,
         "cache_position": cache_position,
         "max_new_tokens": max_new_tokens,
-        "do_sample": True,
-        "temperature": temperature,
-        "top_k": top_k,
-        "top_p": top_p,
+        **_sampling_generation_kwargs(do_sample, temperature, top_k, top_p),
     }
 
     # Add stop strings if provided
@@ -497,6 +518,7 @@ def generate_with_compacted_cache_batch(
     top_k: Optional[int] = None,
     top_p: Optional[float] = None,
     original_seq_len: Optional[int] = None,
+    do_sample: bool = True,
 ) -> List[str]:
     """
     Batched generator using compacted cache + flex attention.
@@ -516,6 +538,9 @@ def generate_with_compacted_cache_batch(
     original_seq_len : int, optional
         Original sequence length before compaction (used for RoPE offset).
         Each layer computes its own rope_base as: original_seq_len - compacted_prefix_len[layer]
+    do_sample : bool, optional
+        Whether to sample during generation. Defaults to True for backward
+        compatibility. When False, sampling-only parameters are omitted.
     """
     device = next(model.parameters()).device
     model_dtype = next(model.parameters()).dtype
@@ -617,19 +642,18 @@ def generate_with_compacted_cache_batch(
     )
 
     # Generate
+    generate_kwargs = {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "past_key_values": cache,
+        "cache_position": cache_position,
+        "max_new_tokens": max_new_tokens,
+        **_sampling_generation_kwargs(do_sample, temperature, top_k, top_p),
+        "pad_token_id": tokenizer.pad_token_id,
+    }
+
     with torch.no_grad():
-        outputs = model.generate(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            past_key_values=cache,
-            cache_position=cache_position,
-            max_new_tokens=max_new_tokens,
-            do_sample=True,
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-            pad_token_id=tokenizer.pad_token_id
-        )
+        outputs = model.generate(**generate_kwargs)
 
     # Decode
     # outputs shape: (B, input_len + generated_len)

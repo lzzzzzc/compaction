@@ -38,6 +38,25 @@ METHOD_NAMES = {
     DECOUPLED_METHOD_ID: "Decoupled-OMP",
 }
 
+ROUTING_SUMMARY_METRICS = {
+    "relative_mass_sse": "lower_is_better",
+    "mean_log_mass_ratio": "signed_descriptive",
+    "std_log_mass_ratio": "lower_is_better",
+    "p90_abs_centered_log_mass_ratio": "lower_is_better",
+    "l_p_b": "lower_is_better",
+    "l_p_a": "lower_is_better",
+    "d_dist_l1_mean": "lower_is_better",
+    "d_dist_l1_median": "lower_is_better",
+    "d_dist_l1_p90": "lower_is_better",
+    "g_norm_p": "higher_is_better",
+    "d_sub": "descriptive_only",
+    "rank_bc": "descriptive_only",
+    "rank_ac": "descriptive_only",
+    "l_y_b": "lower_is_better",
+    "l_y_a": "lower_is_better",
+    "g_norm_y": "higher_is_better",
+}
+
 DecoupledOMPProblem = DualBudgetProblem
 
 
@@ -109,6 +128,7 @@ class DecoupledOMPResult:
     fit_records: List[Dict]
     test_records: List[Dict]
     support_diagnostics: List[Dict]
+    routing_diagnostics: List[Dict]
     diagnostics: Dict
 
 
@@ -391,6 +411,183 @@ def _mass_relative_residual(
     )
 
 
+def _routing_distribution(
+    queries: torch.Tensor,
+    full_k: torch.Tensor,
+    attention_bias: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return the row-shifted FullKV dictionary and its row sums in FP32."""
+
+    scores = queries.float() @ full_k.float().T / math.sqrt(full_k.shape[1])
+    if attention_bias is not None:
+        scores = scores + torch.broadcast_to(attention_bias.float(), scores.shape)
+    row_max = scores.max(dim=1, keepdim=True).values
+    dictionary = torch.exp(scores - row_max)
+    normalizer = dictionary.sum(dim=1)
+    if not bool(torch.isfinite(dictionary).all().item()):
+        raise RuntimeError("held-out routing dictionary contains NaN or Inf")
+    return dictionary, normalizer
+
+
+def _quantile_tensor(values: torch.Tensor, probability: float) -> float:
+    if values.numel() == 0:
+        raise ValueError("cannot take a quantile of an empty tensor")
+    return float(torch.quantile(values.float(), probability).item())
+
+
+def _orthonormal_column_basis(matrix: torch.Tensor) -> Tuple[torch.Tensor, int]:
+    """Return a thin SVD basis using the documented numerical-rank threshold."""
+
+    if matrix.ndim != 2:
+        raise ValueError("routing matrix must be rank-2")
+    rows, columns = matrix.shape
+    if rows == 0 or columns == 0:
+        return matrix.new_zeros((rows, 0)), 0
+    left, singular_values, _ = torch.linalg.svd(matrix.float(), full_matrices=False)
+    if singular_values.numel() == 0 or float(singular_values[0].item()) == 0.0:
+        return matrix.new_zeros((rows, 0)), 0
+    threshold = (
+        max(rows, columns)
+        * torch.finfo(left.dtype).eps
+        * singular_values[0]
+    )
+    rank = int((singular_values > threshold).sum().item())
+    return left[:, :rank], rank
+
+
+def _projection_residual_loss(
+    basis: torch.Tensor, target: torch.Tensor, epsilon: float
+) -> float:
+    """Compute ||(I - QQ^T)Y||_F^2 / ||Y||_F^2 without materializing QQ^T."""
+
+    if basis.shape[0] != target.shape[0]:
+        raise ValueError("routing basis and target must have the same row count")
+    if basis.shape[1]:
+        residual = target.float() - basis @ (basis.T @ target.float())
+    else:
+        residual = target.float()
+    numerator = residual.double().square().sum()
+    denominator = target.double().square().sum() + epsilon
+    return float((numerator / denominator).item())
+
+
+def _routing_diagnostic_records(
+    problem: DecoupledOMPProblem,
+    cache: FittedCache,
+    epsilon: float,
+) -> List[Dict]:
+    """Measure held-out distribution and oracle routing-space diagnostics.
+
+    The current ``TestQueryGroup`` interface does not carry a held-out
+    attention bias.  This intentionally matches ``_test_records``: support and
+    beta used fit-time bias when supplied, while held-out routing is evaluated
+    with the same unbiased attention semantics as held-out output loss.
+    """
+
+    index_tensor = torch.tensor(
+        cache.indices, dtype=torch.long, device=problem.full_k.device
+    )
+    weights = torch.exp(cache.beta.float())
+    if not bool(torch.isfinite(weights).all().item()):
+        raise RuntimeError("compact beta produces non-finite routing weights")
+    records: List[Dict] = []
+    for group in problem.test_query_groups:
+        for local_head, query_head_id in enumerate(group.query_head_indices):
+            queries = group.queries[local_head]
+            dictionary, full_normalizer = _routing_distribution(
+                queries, problem.full_k
+            )
+            selected = dictionary[:, index_tensor]
+            weighted = selected * weights.unsqueeze(0)
+            compact_normalizer = weighted.sum(dim=1)
+            if bool((compact_normalizer <= 0).any().item()):
+                raise RuntimeError("compact routing normalizer must be positive")
+
+            full_attention = dictionary / full_normalizer.unsqueeze(1)
+            b_compact = weighted / full_normalizer.unsqueeze(1)
+            a_compact = weighted / compact_normalizer.unsqueeze(1)
+            full_on_support = full_attention[:, index_tensor]
+            target_norm_squared = full_attention.double().square().sum()
+
+            def distribution_loss(compact: torch.Tensor) -> float:
+                # The compact matrix is conceptually embedded with zeros at all
+                # non-support FullKV token coordinates.
+                residual_squared = (
+                    target_norm_squared
+                    - 2 * (compact.double() * full_on_support.double()).sum()
+                    + compact.double().square().sum()
+                ).clamp_min(0)
+                return float(
+                    (residual_squared / (target_norm_squared + epsilon)).item()
+                )
+
+            log_mass_ratio = torch.log(compact_normalizer / full_normalizer)
+            centered_log_mass_ratio = log_mass_ratio - log_mass_ratio.mean()
+            distance_per_query = (a_compact - b_compact).abs().sum(dim=1)
+            b_basis, rank_b = _orthonormal_column_basis(b_compact)
+            a_basis, rank_a = _orthonormal_column_basis(a_compact)
+            overlap_squared = (
+                (a_basis.T @ b_basis).double().square().sum()
+                if rank_a and rank_b
+                else torch.zeros((), device=queries.device, dtype=torch.float64)
+            )
+            subspace_distance_squared = max(
+                0.0, float(rank_a + rank_b - 2 * overlap_squared.item())
+            )
+            teacher = full_attention @ problem.full_v.float()
+            loss_y_b = _projection_residual_loss(b_basis, teacher, epsilon)
+            loss_y_a = _projection_residual_loss(a_basis, teacher, epsilon)
+            loss_p_b = distribution_loss(b_compact)
+            loss_p_a = distribution_loss(a_compact)
+            mass_residual = compact_normalizer.double() - full_normalizer.double()
+            mass_relative_sse = float(
+                (
+                    mass_residual.square().sum()
+                    / (full_normalizer.double().square().sum() + epsilon)
+                ).item()
+            )
+            records.append(
+                {
+                    "sample_id": problem.sample_id,
+                    "question_id": group.question_id,
+                    "layer_id": problem.layer_id,
+                    "kv_head_id": problem.kv_head_id,
+                    "query_head_id": int(query_head_id),
+                    "method_id": cache.method_id,
+                    "method": METHOD_NAMES[cache.method_id],
+                    "budget_index": cache.budget_index,
+                    "budget_ratio": cache.budget_ratio,
+                    "budget_tokens": cache.budget_tokens,
+                    "num_test_queries": int(queries.shape[0]),
+                    "routing_only": True,
+                    "oracle_routing_space": True,
+                    "qtest_used_for_fitting": False,
+                    "beta_source": cache.beta_source,
+                    "relative_mass_sse": mass_relative_sse,
+                    "mean_log_mass_ratio": float(log_mass_ratio.mean().item()),
+                    "std_log_mass_ratio": float(
+                        log_mass_ratio.std(unbiased=False).item()
+                    ),
+                    "p90_abs_centered_log_mass_ratio": _quantile_tensor(
+                        centered_log_mass_ratio.abs(), 0.90
+                    ),
+                    "l_p_b": loss_p_b,
+                    "l_p_a": loss_p_a,
+                    "d_dist_l1_mean": float(distance_per_query.mean().item()),
+                    "d_dist_l1_median": _quantile_tensor(distance_per_query, 0.50),
+                    "d_dist_l1_p90": _quantile_tensor(distance_per_query, 0.90),
+                    "g_norm_p": loss_p_b - loss_p_a,
+                    "d_sub": math.sqrt(subspace_distance_squared),
+                    "rank_bc": rank_b,
+                    "rank_ac": rank_a,
+                    "l_y_b": loss_y_b,
+                    "l_y_a": loss_y_a,
+                    "g_norm_y": loss_y_b - loss_y_a,
+                }
+            )
+    return records
+
+
 def _validate_controlled_omp(omp: OMPCompaction) -> None:
     if omp.nnls_iters != 0:
         raise ValueError("controlled beta fitting requires nnls_iters=0")
@@ -520,6 +717,11 @@ def run_decoupled_omp_experiment(
         for cache in caches.values()
         for row in _test_records(problem, cache, config.epsilon)
     ]
+    routing_diagnostics = [
+        row
+        for cache in caches.values()
+        for row in _routing_diagnostic_records(problem, cache, config.epsilon)
+    ]
 
     dictionary, mass_target = _partition_mass_problem(
         problem.full_k, problem.q_fit, problem.attention_bias_fit
@@ -605,6 +807,9 @@ def run_decoupled_omp_experiment(
         "beta_nnls_upper_bound": omp.nnls_upper_bound,
         "beta_solver": "torch_lstsq_then_box_clamp",
         "value_ridge": config.ridge,
+        "routing_diagnostics_qtest_only": True,
+        "routing_diagnostics_value_refit_count": 0,
+        "routing_diagnostics_oracle_routing_space": True,
         "tensor_artifacts_saved": False,
     }
     report("fit and held-out evaluation complete")
@@ -613,6 +818,7 @@ def run_decoupled_omp_experiment(
         fit_records=fit_records,
         test_records=test_records,
         support_diagnostics=support_diagnostics,
+        routing_diagnostics=routing_diagnostics,
         diagnostics=diagnostics,
     )
 
@@ -810,6 +1016,129 @@ def build_paired_summary(
     return rows
 
 
+def _routing_pair_key(row: Mapping[str, object]) -> Tuple:
+    return _pair_key(row) + (
+        str(row["question_id"]),
+        int(row["query_head_id"]),
+    )
+
+
+def build_routing_paired_summary(
+    routing_diagnostics: Sequence[Mapping[str, object]],
+    bootstrap_reps: int = 2000,
+    bootstrap_seed: int = 29,
+    epsilon: float = 1e-12,
+) -> List[Dict]:
+    """Aggregate held-out routing metrics as paired Decoupled minus Original.
+
+    A row is paired at article, fit-seed, layer, KV-head, budget, question, and
+    query-head granularity.  ``metric_direction`` is deliberately descriptive:
+    projector deformation has no inherent good/bad direction, whereas losses
+    and signed normalization gains do.
+    """
+
+    if bootstrap_reps < 0:
+        raise ValueError("bootstrap_reps must be non-negative")
+    if epsilon <= 0:
+        raise ValueError("epsilon must be positive")
+    required = {ORIGINAL_METHOD_ID, DECOUPLED_METHOD_ID}
+    rows: List[Dict] = []
+    for metric, direction in ROUTING_SUMMARY_METRICS.items():
+        grouped: Dict[Tuple, Dict[str, float]] = {}
+        provenance: Dict[Tuple, Mapping[str, object]] = {}
+        for record in routing_diagnostics:
+            key = _routing_pair_key(record)
+            grouped.setdefault(key, {})[str(record["method_id"])] = float(
+                record[metric]
+            )
+            provenance[key] = record
+        pairs: List[Dict] = []
+        for key, methods in grouped.items():
+            missing = required - set(methods)
+            if missing:
+                raise ValueError(
+                    f"routing paired summary is missing methods {sorted(missing)}"
+                )
+            record = provenance[key]
+            original = methods[ORIGINAL_METHOD_ID]
+            decoupled = methods[DECOUPLED_METHOD_ID]
+            pairs.append(
+                {
+                    "sample_id": key[0],
+                    "budget_index": int(record["budget_index"]),
+                    "budget_ratio": float(record["budget_ratio"]),
+                    "budget_tokens": int(record["budget_tokens"]),
+                    "original": original,
+                    "decoupled": decoupled,
+                    "absolute_delta": decoupled - original,
+                    "relative_delta": (decoupled - original)
+                    / max(abs(original), epsilon),
+                }
+            )
+        for budget_index, budget_ratio in sorted(
+            {
+                (int(pair["budget_index"]), float(pair["budget_ratio"]))
+                for pair in pairs
+            }
+        ):
+            selected = [
+                pair
+                for pair in pairs
+                if int(pair["budget_index"]) == budget_index
+                and float(pair["budget_ratio"]) == budget_ratio
+            ]
+            absolute = [float(pair["absolute_delta"]) for pair in selected]
+            relative = [float(pair["relative_delta"]) for pair in selected]
+            abs_lower, abs_upper = _cluster_bootstrap(
+                selected,
+                "absolute_delta",
+                bootstrap_reps,
+                bootstrap_seed + 1000 * budget_index + len(rows),
+            )
+            rel_lower, rel_upper = _cluster_bootstrap(
+                selected,
+                "relative_delta",
+                bootstrap_reps,
+                bootstrap_seed + 10000 + 1000 * budget_index + len(rows),
+            )
+            realized_budgets = [int(pair["budget_tokens"]) for pair in selected]
+            rows.append(
+                {
+                    "metric_split": "heldout_routing",
+                    "metric": metric,
+                    "metric_direction": direction,
+                    "delta_convention": "decoupled_minus_original",
+                    "budget_index": budget_index,
+                    "budget_ratio": budget_ratio,
+                    "budget_tokens_min": min(realized_budgets),
+                    "budget_tokens_max": max(realized_budgets),
+                    "budget_tokens_mean": sum(realized_budgets)
+                    / len(realized_budgets),
+                    "paired_unit_count": len(selected),
+                    "article_count": len(
+                        {str(pair["sample_id"]) for pair in selected}
+                    ),
+                    "original_mean": sum(
+                        float(pair["original"]) for pair in selected
+                    )
+                    / len(selected),
+                    "decoupled_mean": sum(
+                        float(pair["decoupled"]) for pair in selected
+                    )
+                    / len(selected),
+                    "decoupled_minus_original_mean": sum(absolute) / len(absolute),
+                    "decoupled_minus_original_ci95_lower": abs_lower,
+                    "decoupled_minus_original_ci95_upper": abs_upper,
+                    "relative_delta_mean": sum(relative) / len(relative),
+                    "relative_delta_ci95_lower": rel_lower,
+                    "relative_delta_ci95_upper": rel_upper,
+                    "bootstrap_cluster": "sample_id_article",
+                    "bootstrap_reps": bootstrap_reps,
+                }
+            )
+    return rows
+
+
 __all__ = [
     "DECOUPLED_METHOD_ID",
     "METHOD_NAMES",
@@ -821,6 +1150,7 @@ __all__ = [
     "FittedCache",
     "TestQueryGroup",
     "build_paired_summary",
+    "build_routing_paired_summary",
     "compute_budgets",
     "run_decoupled_omp_experiment",
     "select_unit_weight_order",

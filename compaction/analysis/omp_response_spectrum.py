@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import time
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
@@ -22,6 +22,10 @@ from compaction.analysis.dual_budget_kv import (
     compact_design,
     pad_design,
     teacher_output,
+)
+from compaction.analysis.routing_diagnostics import (
+    build_routing_paired_summary,
+    heldout_routing_records,
 )
 
 
@@ -147,6 +151,9 @@ class ResponseSpectrumResult:
 
     state_records: List[Dict]
     routing_transition_records: List[Dict]
+    comparison_records: List[Dict]
+    routing_diagnostics: List[Dict]
+    routing_paired_summary: List[Dict]
     diagnostics: Dict
 
 
@@ -818,7 +825,8 @@ def _response_gram_and_metrics(
     supports: Mapping[int, Sequence[int]],
     config: ResponseSpectrumConfig,
     progress: Optional[ProgressCallback] = None,
-) -> Tuple[Dict[int, Dict[str, float]], Dict[str, object], Optional[Dict[int, Tuple[int, ...]]]]:
+    return_factor: bool = False,
+):
     """Build the paper-response Gram in chunks and return scalar spectrum metrics."""
 
     device = problem.full_k.device
@@ -1007,7 +1015,63 @@ def _response_gram_and_metrics(
             "response_barycenter_relative_norm": barycenter_relative_norm,
             "response_barycenter_warning": diagnostics["response_barycenter_warning"],
         })
+    if return_factor:
+        return metrics, diagnostics, greedy_supports, factor, eigenvalues
     return metrics, diagnostics, greedy_supports
+
+
+def _frozen_response_metrics(
+    factor: torch.Tensor,
+    eigenvalues: torch.Tensor,
+    supports: Mapping[int, Sequence[int]],
+    config: ResponseSpectrumConfig,
+    label: str,
+) -> Dict[int, Dict[str, float]]:
+    """Evaluate one frozen nested support family in a response factor."""
+
+    maximum_budget = max(supports)
+    order = list(supports[maximum_budget])
+    if any(list(supports[budget]) != order[:budget] for budget in supports):
+        raise ValueError(f"{label} supports must be direct prefixes")
+    curve = _full_prefix_projection_curve(factor, order, eigenvalues, config, label)
+    result: Dict[int, Dict[str, float]] = {}
+    for budget in supports:
+        residual, tail = curve[int(budget)]
+        result[int(budget)] = {
+            "r_resp": residual,
+            "spectral_tail": tail,
+            "excess_response_residual": residual - tail,
+        }
+    _validate_projection_curve(
+        {budget: {
+            "response_residual": row["r_resp"],
+            "intrinsic_spectral_tail_tau": row["spectral_tail"],
+        } for budget, row in result.items()},
+        "response_residual",
+        config,
+    )
+    return result
+
+
+def _heldout_response_problem(problem: ResponseSpectrumProblem) -> ResponseSpectrumProblem:
+    """Flatten all held-out query rows with equal query weight for Gram evaluation."""
+
+    queries = torch.cat(
+        [group.queries.reshape(-1, group.queries.shape[-1]) for group in problem.test_query_groups],
+        dim=0,
+    )
+    if queries.shape[0] == 0:
+        raise ValueError("held-out response geometry requires at least one query")
+    return ResponseSpectrumProblem(
+        sample_id=problem.sample_id,
+        layer_id=problem.layer_id,
+        kv_head_id=problem.kv_head_id,
+        full_k=problem.full_k,
+        full_v=problem.full_v,
+        q_fit=queries,
+        test_query_groups=(),
+        attention_bias_fit=None,
+    )
 
 
 def run_omp_response_spectrum_audit(
@@ -1042,11 +1106,25 @@ def run_omp_response_spectrum_audit(
             "elapsed_seconds": time.perf_counter() - selection_started,
             "selected_key_count": len(canonical_order),
         })
-    response_metrics, response_diagnostics, response_greedy_supports = _response_gram_and_metrics(
-        problem, supports, config, progress
+    response_metrics, response_diagnostics, response_greedy_supports, fit_factor, fit_eigenvalues = _response_gram_and_metrics(
+        problem, supports, config, progress, return_factor=True
     )
     if config.refit_response_greedy and response_greedy_supports is None:
         raise RuntimeError("response-greedy refit requested without a response-greedy order")
+    fit_omp_geometry = _frozen_response_metrics(
+        fit_factor, fit_eigenvalues, supports, config, "OMP Q-fit response geometry"
+    )
+    fit_response_greedy_geometry = (
+        _frozen_response_metrics(
+            fit_factor,
+            fit_eigenvalues,
+            response_greedy_supports,
+            config,
+            "Response-Greedy Q-fit response geometry",
+        )
+        if response_greedy_supports is not None
+        else None
+    )
     target = teacher_output(
         problem.q_fit, problem.full_k, problem.full_v, problem.attention_bias_fit
     )
@@ -1066,6 +1144,9 @@ def run_omp_response_spectrum_audit(
             "kv_head_id": problem.kv_head_id,
             "budget_tokens": int(budget),
             **response_metrics[int(budget)],
+            "r_resp_fit": fit_omp_geometry[int(budget)]["r_resp"],
+            "r_resp_fit_spectral_tail": fit_omp_geometry[int(budget)]["spectral_tail"],
+            "r_resp_fit_excess": fit_omp_geometry[int(budget)]["excess_response_residual"],
             "fit_sse": fit.fit_sse,
             "fit_target_sse": target_sse,
             "fit_relative_frobenius_squared": fit.fit_sse / target_sse,
@@ -1104,6 +1185,9 @@ def run_omp_response_spectrum_audit(
             )
             record = state_records[config.budgets.index(int(budget))]
             record.update({
+                "response_greedy_r_resp_fit": fit_response_greedy_geometry[int(budget)]["r_resp"],
+                "response_greedy_r_resp_fit_spectral_tail": fit_response_greedy_geometry[int(budget)]["spectral_tail"],
+                "response_greedy_r_resp_fit_excess": fit_response_greedy_geometry[int(budget)]["excess_response_residual"],
                 "response_greedy_fit_sse": fit.fit_sse,
                 "response_greedy_fit_target_sse": target_sse,
                 "response_greedy_fit_relative_frobenius_squared": fit.fit_sse / target_sse,
@@ -1300,6 +1384,62 @@ def run_omp_response_spectrum_audit(
                     "elapsed_seconds": time.perf_counter() - started,
                 })
 
+    comparison_records: List[Dict] = []
+    routing_diagnostics: List[Dict] = []
+    routing_paired_summary: List[Dict] = []
+    if config.refit_response_greedy:
+        assert response_greedy_supports is not None
+        # Evaluate a fresh held-out response Gram only after all Q-fit fits are frozen.
+        test_config = replace(
+            config,
+            run_response_greedy=False,
+            refit_response_greedy=False,
+            fit_shared_value=False,
+            fit_high_budget_beta_shared_value=False,
+            routing_transition_pairs=(),
+            spec_max_queries=None,
+        )
+        test_problem = _heldout_response_problem(problem)
+        _, _, _, test_factor, test_eigenvalues = _response_gram_and_metrics(
+            test_problem, supports, test_config, None, return_factor=True
+        )
+        test_omp_geometry = _frozen_response_metrics(
+            test_factor, test_eigenvalues, supports, test_config,
+            "OMP Q-test response geometry",
+        )
+        test_response_greedy_geometry = _frozen_response_metrics(
+            test_factor, test_eigenvalues, response_greedy_supports, test_config,
+            "Response-Greedy Q-test response geometry",
+        )
+        for budget_index, budget in enumerate(config.budgets):
+            omp_fit = omp_fits_by_budget[int(budget)]
+            rg_fit = response_greedy_fits_by_budget[int(budget)]
+            routing_diagnostics.extend(heldout_routing_records(
+                sample_id=problem.sample_id, layer_id=problem.layer_id,
+                kv_head_id=problem.kv_head_id, method_id="omp", method="OMP",
+                budget_index=budget_index, budget_tokens=int(budget),
+                full_k=problem.full_k, full_v=problem.full_v,
+                test_query_groups=problem.test_query_groups, indices=omp_fit.indices,
+                beta=omp_fit.beta, deployed_value=omp_fit.value, epsilon=config.epsilon,
+            ))
+            routing_diagnostics.extend(heldout_routing_records(
+                sample_id=problem.sample_id, layer_id=problem.layer_id,
+                kv_head_id=problem.kv_head_id, method_id="response_greedy",
+                method="Response-Greedy", budget_index=budget_index,
+                budget_tokens=int(budget), full_k=problem.full_k, full_v=problem.full_v,
+                test_query_groups=problem.test_query_groups, indices=rg_fit.indices,
+                beta=rg_fit.beta, deployed_value=rg_fit.value, epsilon=config.epsilon,
+            ))
+            record = state_records[budget_index]
+            record.update({
+                "r_resp_test": test_omp_geometry[int(budget)]["r_resp"],
+                "r_resp_test_spectral_tail": test_omp_geometry[int(budget)]["spectral_tail"],
+                "r_resp_test_excess": test_omp_geometry[int(budget)]["excess_response_residual"],
+                "response_greedy_r_resp_test": test_response_greedy_geometry[int(budget)]["r_resp"],
+                "response_greedy_r_resp_test_spectral_tail": test_response_greedy_geometry[int(budget)]["spectral_tail"],
+                "response_greedy_r_resp_test_excess": test_response_greedy_geometry[int(budget)]["excess_response_residual"],
+            })
+
     # No Q_val is accessed until every independent and shared-Value Q_fit fit has frozen.
     for record, fit, method in frozen:
         method_info = {
@@ -1339,15 +1479,56 @@ def run_omp_response_spectrum_audit(
                 ],
             })
 
+    if config.refit_response_greedy:
+        for budget_index, budget in enumerate(config.budgets):
+            record = state_records[budget_index]
+            comparison_records.extend((
+                {
+                    "sample_id": problem.sample_id, "layer_id": problem.layer_id,
+                    "kv_head_id": problem.kv_head_id, "budget_index": budget_index,
+                    "budget_tokens": int(budget), "method_id": "omp", "method": "OMP",
+                    "selection_split": "q_fit", "evaluation_split": "q_test",
+                    "r_resp_fit": record["r_resp_fit"],
+                    "r_resp_fit_spectral_tail": record["r_resp_fit_spectral_tail"],
+                    "r_resp_fit_excess": record["r_resp_fit_excess"],
+                    "r_resp_test": record["r_resp_test"],
+                    "r_resp_test_spectral_tail": record["r_resp_test_spectral_tail"],
+                    "r_resp_test_excess": record["r_resp_test_excess"],
+                    "l_fit": record["fit_relative_frobenius_squared"],
+                    "l_deploy_test": record["validation_relative_frobenius_squared"],
+                },
+                {
+                    "sample_id": problem.sample_id, "layer_id": problem.layer_id,
+                    "kv_head_id": problem.kv_head_id, "budget_index": budget_index,
+                    "budget_tokens": int(budget), "method_id": "response_greedy",
+                    "method": "Response-Greedy", "selection_split": "q_fit",
+                    "evaluation_split": "q_test",
+                    "r_resp_fit": record["response_greedy_r_resp_fit"],
+                    "r_resp_fit_spectral_tail": record["response_greedy_r_resp_fit_spectral_tail"],
+                    "r_resp_fit_excess": record["response_greedy_r_resp_fit_excess"],
+                    "r_resp_test": record["response_greedy_r_resp_test"],
+                    "r_resp_test_spectral_tail": record["response_greedy_r_resp_test_spectral_tail"],
+                    "r_resp_test_excess": record["response_greedy_r_resp_test_excess"],
+                    "l_fit": record["response_greedy_fit_relative_frobenius_squared"],
+                    "l_deploy_test": record["response_greedy_validation_relative_frobenius_squared"],
+                },
+            ))
+        routing_paired_summary = build_routing_paired_summary(routing_diagnostics, config.epsilon)
+
     return ResponseSpectrumResult(
         state_records=state_records,
         routing_transition_records=routing_transition_records,
+        comparison_records=comparison_records,
+        routing_diagnostics=routing_diagnostics,
+        routing_paired_summary=routing_paired_summary,
         diagnostics={
             "experiment": "omp_paper_response_spectrum_audit",
             "claim_boundary": "empirical Q-fit response geometry and frozen held-out attention-output only; no minimax or downstream claim",
             "canonical_order_count": 1,
             "budget_count": len(config.budgets),
             "routing_transition_record_count": len(routing_transition_records),
+            "comparison_record_count": len(comparison_records),
+            "routing_diagnostic_count": len(routing_diagnostics),
             "tensor_artifacts_saved": False,
             **response_diagnostics,
             **shared_value_diagnostics,

@@ -21,6 +21,7 @@ from compaction.analysis.decoupled_omp import (
     DecoupledOMPProblem,
     TestQueryGroup,
     build_paired_summary,
+    build_routing_paired_summary,
     compute_budgets,
     run_decoupled_omp_experiment,
 )
@@ -46,6 +47,9 @@ from scripts.run_multi_budget_kv import (
 )
 
 
+DEFAULT_BUDGET_RATIOS = (0.05, 0.10)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -65,11 +69,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--questions-per-article", type=int, default=3)
     parser.add_argument("--question-seed", type=int, default=0)
     parser.add_argument("--seeds", type=_comma_ints, default=(0, 1, 2))
-    parser.add_argument(
+    budget_group = parser.add_mutually_exclusive_group()
+    budget_group.add_argument(
         "--budget-ratios",
         type=_comma_floats,
-        default=(0.05, 0.10),
+        default=None,
         help="Strictly increasing cache ratios in (0,1]. Default: 0.05,0.10.",
+    )
+    budget_group.add_argument(
+        "--budget-tokens",
+        type=_comma_ints,
+        default=None,
+        help=(
+            "Strictly increasing fixed token budgets per KV head, for example "
+            "4,8,16,32. Actual per-article ratios remain recorded as provenance."
+        ),
     )
     parser.add_argument("--layers", default="representative4")
     parser.add_argument("--kv-heads", default="all")
@@ -95,6 +109,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="bfloat16",
     )
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument(
+        "--mechanism-gate",
+        action="store_true",
+        help=(
+            "Run the fixed minimal routing-mechanism gate: one article from "
+            "--start-article, the middle global layer, all KV heads, and seeds 0,1,2."
+        ),
+    )
     parser.add_argument("--verbose-queries", action="store_true")
     return parser
 
@@ -108,13 +130,26 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("queries_per_kv_head must be positive")
     if len(set(args.seeds)) != len(args.seeds):
         raise ValueError("seeds must not contain duplicates")
-    ratios = tuple(float(value) for value in args.budget_ratios)
-    if len(ratios) < 2:
-        raise ValueError("at least two budget ratios are required")
-    if any(value <= 0 or value > 1 for value in ratios):
-        raise ValueError("budget ratios must lie in (0,1]")
-    if any(left >= right for left, right in zip(ratios, ratios[1:])):
-        raise ValueError("budget ratios must be strictly increasing")
+    if args.budget_ratios is None and args.budget_tokens is None:
+        args.budget_ratios = DEFAULT_BUDGET_RATIOS
+    if args.budget_tokens is not None:
+        budgets = tuple(int(value) for value in args.budget_tokens)
+        if len(budgets) < 2:
+            raise ValueError("at least two fixed token budgets are required")
+        if any(value <= 0 for value in budgets):
+            raise ValueError("fixed token budgets must be positive")
+        if any(left >= right for left, right in zip(budgets, budgets[1:])):
+            raise ValueError("fixed token budgets must be strictly increasing")
+        args.budget_tokens = budgets
+    else:
+        ratios = tuple(float(value) for value in args.budget_ratios)
+        if len(ratios) < 2:
+            raise ValueError("at least two budget ratios are required")
+        if any(value <= 0 or value > 1 for value in ratios):
+            raise ValueError("budget ratios must lie in (0,1]")
+        if any(left >= right for left, right in zip(ratios, ratios[1:])):
+            raise ValueError("budget ratios must be strictly increasing")
+        args.budget_ratios = ratios
     if args.ridge != 0:
         raise ValueError("the controlled experiment requires --ridge 0")
     if args.nnls_iters != 0:
@@ -129,8 +164,20 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("bootstrap_reps must be non-negative")
 
 
+def _apply_mechanism_gate(args: argparse.Namespace) -> None:
+    """Freeze the pre-registered small routing diagnostic configuration."""
+
+    if not args.mechanism_gate:
+        return
+    args.n_articles = 1
+    args.layers = "representative1"
+    args.kv_heads = "all"
+    args.seeds = (0, 1, 2)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    _apply_mechanism_gate(args)
     _validate_args(args)
     _progress("[setup] importing experiment dependencies")
     from compaction.query_generation import QueryGenerator
@@ -197,6 +244,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     fit_records: List[Dict] = []
     test_records: List[Dict] = []
     support_diagnostics: List[Dict] = []
+    routing_diagnostics: List[Dict] = []
     diagnostics: List[Dict] = []
     sample_metadata: List[Dict] = []
     failures: List[Dict] = []
@@ -204,7 +252,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _progress(
         f"[setup] ready: articles={len(articles)}, seeds={list(args.seeds)}, "
         f"layers={selected_layers}, kv_heads={selected_heads}, "
-        f"budget_ratios={list(args.budget_ratios)}"
+        f"budget_{'tokens' if args.budget_tokens is not None else 'ratios'}="
+        f"{list(args.budget_tokens or args.budget_ratios)}"
     )
 
     for dataset_index, article in enumerate(articles, start=args.start_article):
@@ -310,7 +359,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         full_k = _head_tensor(keys_layer, kv_head_id, "full_k")
                         full_v = _head_tensor(values_layer, kv_head_id, "full_v")
                         token_count = int(full_k.shape[0])
-                        budgets = compute_budgets(token_count, args.budget_ratios)
+                        if args.budget_tokens is not None:
+                            budgets = tuple(args.budget_tokens)
+                            if budgets[-1] > token_count:
+                                raise ValueError(
+                                    f"fixed maximum budget {budgets[-1]} exceeds "
+                                    f"the {token_count}-token FullKV context"
+                                )
+                            budget_ratios = tuple(
+                                budget / token_count for budget in budgets
+                            )
+                        else:
+                            budgets = compute_budgets(
+                                token_count, args.budget_ratios
+                            )
+                            budget_ratios = tuple(args.budget_ratios)
                         q_fit = q_fit_all[layer_id, kv_head_id]
                         if q_fit.shape[0] < budgets[-1]:
                             raise ValueError(
@@ -351,7 +414,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         )
                         config = DecoupledOMPConfig(
                             budgets=budgets,
-                            budget_ratios=args.budget_ratios,
+                            budget_ratios=budget_ratios,
                             ridge=args.ridge,
                         )
                         _progress(
@@ -379,6 +442,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             {**row, **provenance}
                             for row in result.support_diagnostics
                         )
+                        routing_diagnostics.extend(
+                            {**row, **provenance}
+                            for row in result.routing_diagnostics
+                        )
                         diagnostics.append({**result.diagnostics, **provenance})
                         sample_metadata.append(
                             {
@@ -389,7 +456,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 "kv_head_id": kv_head_id,
                                 "context_tokens": token_count,
                                 "original_token_length": original_length,
-                                "budget_ratios": list(args.budget_ratios),
+                                "budget_mode": (
+                                    "fixed_tokens"
+                                    if args.budget_tokens is not None
+                                    else "ratios"
+                                ),
+                                "budget_ratios": list(budget_ratios),
                                 "budget_tokens": list(budgets),
                                 "n_fit_queries": int(q_fit.shape[0]),
                                 "question_ids": [
@@ -427,19 +499,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         bootstrap_reps=args.bootstrap_reps,
         bootstrap_seed=args.bootstrap_seed,
     )
+    routing_paired_summary = build_routing_paired_summary(
+        routing_diagnostics,
+        bootstrap_reps=args.bootstrap_reps,
+        bootstrap_seed=args.bootstrap_seed,
+    )
     _write_jsonl(output_dir / "fit_records.jsonl", fit_records)
     _write_jsonl(output_dir / "test_records.jsonl", test_records)
     _write_jsonl(
         output_dir / "support_diagnostics.jsonl", support_diagnostics
     )
+    _write_jsonl(output_dir / "routing_diagnostics.jsonl", routing_diagnostics)
     _write_jsonl(output_dir / "paired_summary.jsonl", paired_summary)
+    _write_jsonl(
+        output_dir / "routing_paired_summary.jsonl", routing_paired_summary
+    )
     _write_jsonl(output_dir / "diagnostics.jsonl", diagnostics)
     _write_jsonl(output_dir / "sample_metadata.jsonl", sample_metadata)
     _write_jsonl(output_dir / "failures.jsonl", failures)
     _write_csv(output_dir / "fit_records.csv", fit_records)
     _write_csv(output_dir / "test_records.csv", test_records)
     _write_csv(output_dir / "support_diagnostics.csv", support_diagnostics)
+    _write_csv(output_dir / "routing_diagnostics.csv", routing_diagnostics)
     _write_csv(output_dir / "paired_summary.csv", paired_summary)
+    _write_csv(
+        output_dir / "routing_paired_summary.csv", routing_paired_summary
+    )
 
     run_config = {
         "experiment": "decoupled_omp_comparison",
@@ -458,6 +543,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "Fit and held-out attention-output reconstruction only; no QA accuracy, "
             "perplexity, or compressed-decode validation."
         ),
+        "routing_diagnostic_definition": {
+            "split": "held-out Q_test only",
+            "beta": "frozen exact-budget beta; no diagnostic beta refit",
+            "value": "not used by distribution/routing-space metrics",
+            "b_compact": "D_S exp(beta) / Z_full",
+            "a_compact": "D_S exp(beta) / Z_compact",
+            "oracle_routing_space": (
+                "L_Y is fixed-routing least-squares capacity against FullKV "
+                "output Y, not deployed compact-Value loss."
+            ),
+        },
+        "mechanism_gate": bool(args.mechanism_gate),
         "arguments": vars(args),
         "device": device,
         "selected_layers": selected_layers,
@@ -469,7 +566,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "failure_count": len(failures),
         "fit_record_count": len(fit_records),
         "test_record_count": len(test_records),
+        "routing_diagnostic_count": len(routing_diagnostics),
         "paired_summary_count": len(paired_summary),
+        "routing_paired_summary_count": len(routing_paired_summary),
         "tensor_artifacts_saved": False,
         "qtest_used_for_fitting": False,
         "torch_version": torch.__version__,

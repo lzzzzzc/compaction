@@ -12,7 +12,12 @@ from compaction.analysis.decoupled_omp import (
     DecoupledOMPProblem,
     TestQueryGroup,
     build_paired_summary,
+    build_routing_paired_summary,
     compute_budgets,
+    _orthonormal_column_basis,
+    _projection_residual_loss,
+    _routing_diagnostic_records,
+    _routing_distribution,
     run_decoupled_omp_experiment,
     select_unit_weight_order,
 )
@@ -21,7 +26,11 @@ from compaction.analysis.dual_budget_kv import (
     solve_value_lsq,
     teacher_output,
 )
-from scripts.run_decoupled_omp import _validate_args, build_parser
+from scripts.run_decoupled_omp import (
+    _apply_mechanism_gate,
+    _validate_args,
+    build_parser,
+)
 
 
 def _problem(test_shift: float = 0.0) -> DecoupledOMPProblem:
@@ -116,7 +125,9 @@ class DecoupledOMPTest(unittest.TestCase):
         low = result.caches[(DECOUPLED_METHOD_ID, 2)]
         high = result.caches[(DECOUPLED_METHOD_ID, 4)]
         self.assertEqual(low.indices, high.indices[:2])
-        for row in result.fit_records + result.test_records:
+        for row in (
+            result.fit_records + result.test_records + result.routing_diagnostics
+        ):
             for key, value in row.items():
                 if isinstance(value, float):
                     self.assertTrue(math.isfinite(value), key)
@@ -170,6 +181,76 @@ class DecoupledOMPTest(unittest.TestCase):
         test_a = [row["global_relative_frobenius_squared"] for row in result_a.test_records]
         test_b = [row["global_relative_frobenius_squared"] for row in result_b.test_records]
         self.assertNotEqual(test_a, test_b)
+        routing_a = [row["l_p_a"] for row in result_a.routing_diagnostics]
+        routing_b = [row["l_p_a"] for row in result_b.routing_diagnostics]
+        self.assertNotEqual(routing_a, routing_b)
+
+    def test_routing_diagnostics_match_distribution_and_oracle_lsq_identities(self):
+        result = run_decoupled_omp_experiment(self.problem, _omp(), self.config)
+        cache = result.caches[(ORIGINAL_METHOD_ID, 2)]
+        record = _routing_diagnostic_records(
+            self.problem, cache, self.config.epsilon
+        )[0]
+        queries = self.problem.test_query_groups[0].queries[0]
+        dictionary, full_normalizer = _routing_distribution(
+            queries, self.problem.full_k
+        )
+        indices = torch.tensor(cache.indices, dtype=torch.long)
+        weighted = dictionary[:, indices] * torch.exp(cache.beta).unsqueeze(0)
+        compact_normalizer = weighted.sum(dim=1)
+        b_compact = weighted / full_normalizer.unsqueeze(1)
+        a_compact = weighted / compact_normalizer.unsqueeze(1)
+        full_attention = dictionary / full_normalizer.unsqueeze(1)
+        teacher = full_attention @ self.problem.full_v
+
+        torch.testing.assert_close(a_compact.sum(dim=1), torch.ones_like(full_normalizer))
+        torch.testing.assert_close(
+            b_compact.sum(dim=1), compact_normalizer / full_normalizer
+        )
+        expected_dist = (a_compact - b_compact).abs().sum(dim=1)
+        torch.testing.assert_close(
+            expected_dist, (1 - compact_normalizer / full_normalizer).abs()
+        )
+        self.assertAlmostEqual(
+            record["d_dist_l1_mean"], float(expected_dist.mean().item()), places=6
+        )
+        basis_b, _ = _orthonormal_column_basis(b_compact)
+        expected_l_y_b = _projection_residual_loss(
+            basis_b, teacher, self.config.epsilon
+        )
+        expected_values = solve_value_lsq(b_compact, teacher, ridge=0.0)
+        expected_residual = (b_compact @ expected_values - teacher).double()
+        expected_lsq_loss = float(
+            (
+                expected_residual.square().sum()
+                / (teacher.double().square().sum() + self.config.epsilon)
+            ).item()
+        )
+        self.assertAlmostEqual(record["l_y_b"], expected_l_y_b, places=6)
+        self.assertAlmostEqual(record["l_y_b"], expected_lsq_loss, places=5)
+
+    def test_implicit_projector_distance_matches_explicit_projectors(self):
+        a = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+        b = torch.tensor([[1.0, 1.0], [1.0, -1.0], [0.0, 1.0]])
+        qa, rank_a = _orthonormal_column_basis(a)
+        qb, rank_b = _orthonormal_column_basis(b)
+        implicit_squared = rank_a + rank_b - 2 * float(
+            (qa.T @ qb).double().square().sum().item()
+        )
+        explicit = torch.linalg.norm(qa @ qa.T - qb @ qb.T, ord="fro")
+        self.assertAlmostEqual(
+            math.sqrt(max(0.0, implicit_squared)),
+            float(explicit.item()),
+            places=6,
+        )
+
+    def test_routing_diagnostics_do_not_read_compact_values(self):
+        result = run_decoupled_omp_experiment(self.problem, _omp(), self.config)
+        cache = result.caches[(DECOUPLED_METHOD_ID, 2)]
+        before = _routing_diagnostic_records(self.problem, cache, self.config.epsilon)
+        cache.values.zero_()
+        after = _routing_diagnostic_records(self.problem, cache, self.config.epsilon)
+        self.assertEqual(before, after)
 
     def test_invalid_inputs_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "strictly increasing"):
@@ -273,6 +354,47 @@ class DecoupledOMPTest(unittest.TestCase):
         self.assertTrue(all(row["paired_unit_count"] == 2 for row in summary))
         self.assertTrue(all(row["absolute_delta_mean"] > 0 for row in summary))
 
+    def test_routing_paired_summary_preserves_method_and_budget_pairing(self):
+        records = []
+        for method, value in ((ORIGINAL_METHOD_ID, 1.0), (DECOUPLED_METHOD_ID, 1.5)):
+            records.append(
+                {
+                    "sample_id": "a",
+                    "fit_seed": 0,
+                    "layer_id": 0,
+                    "kv_head_id": 0,
+                    "budget_index": 0,
+                    "budget_ratio": 0.05,
+                    "budget_tokens": 10,
+                    "question_id": "q",
+                    "query_head_id": 0,
+                    "method_id": method,
+                    **{metric: value for metric in (
+                        "relative_mass_sse",
+                        "mean_log_mass_ratio",
+                        "std_log_mass_ratio",
+                        "p90_abs_centered_log_mass_ratio",
+                        "l_p_b",
+                        "l_p_a",
+                        "d_dist_l1_mean",
+                        "d_dist_l1_median",
+                        "d_dist_l1_p90",
+                        "g_norm_p",
+                        "d_sub",
+                        "rank_bc",
+                        "rank_ac",
+                        "l_y_b",
+                        "l_y_a",
+                        "g_norm_y",
+                    )},
+                }
+            )
+        summary = build_routing_paired_summary(records, bootstrap_reps=0)
+        self.assertEqual(len(summary), 16)
+        self.assertTrue(
+            all(row["decoupled_minus_original_mean"] == 0.5 for row in summary)
+        )
+
 
 class DecoupledOMPRunnerTest(unittest.TestCase):
     def test_parser_defaults_match_formal_protocol(self):
@@ -295,6 +417,42 @@ class DecoupledOMPRunnerTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "nnls-iters 0"):
             _validate_args(args)
+
+    def test_parser_accepts_fixed_token_budgets(self):
+        args = build_parser().parse_args(
+            ["--output-dir", "out", "--budget-tokens", "4,8,16,32"]
+        )
+        _validate_args(args)
+        self.assertEqual(args.budget_tokens, (4, 8, 16, 32))
+        self.assertIsNone(args.budget_ratios)
+
+    def test_parser_rejects_nonincreasing_fixed_token_budgets(self):
+        args = build_parser().parse_args(
+            ["--output-dir", "out", "--budget-tokens", "4,4,16"]
+        )
+        with self.assertRaisesRegex(ValueError, "strictly increasing"):
+            _validate_args(args)
+
+    def test_mechanism_gate_uses_the_fixed_minimal_protocol(self):
+        args = build_parser().parse_args(
+            [
+                "--output-dir",
+                "out",
+                "--mechanism-gate",
+                "--n-articles",
+                "10",
+                "--layers",
+                "representative4",
+                "--seeds",
+                "8,9",
+            ]
+        )
+        _apply_mechanism_gate(args)
+        _validate_args(args)
+        self.assertEqual(args.n_articles, 1)
+        self.assertEqual(args.layers, "representative1")
+        self.assertEqual(args.kv_heads, "all")
+        self.assertEqual(args.seeds, (0, 1, 2))
 
 
 if __name__ == "__main__":

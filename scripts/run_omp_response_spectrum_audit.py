@@ -23,6 +23,7 @@ from compaction.analysis.omp_response_spectrum import (
     ResponseSpectrumProblem,
     run_omp_response_spectrum_audit,
 )
+from compaction.analysis.routing_diagnostics import build_routing_paired_summary
 from scripts.run_multi_budget_kv import (
     DEFAULT_MODEL_NAME,
     _capture_question_queries,
@@ -43,6 +44,12 @@ OUTPUT_FILES = {
     "progress.jsonl",
     "state_records.jsonl",
     "state_records.csv",
+    "comparison_records.jsonl",
+    "comparison_records.csv",
+    "routing_diagnostics.jsonl",
+    "routing_diagnostics.csv",
+    "routing_paired_summary.jsonl",
+    "routing_paired_summary.csv",
     "routing_transition_records.jsonl",
     "routing_transition_records.csv",
     "sample_metadata.jsonl",
@@ -116,6 +123,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default=None)
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument(
+        "--mechanism-gate", action="store_true",
+        help=(
+            "Run the deterministic one-article OMP vs Response-Greedy gate: "
+            "middle global layer, all KV heads, RepeatQ seed 0, budgets 4,8,16,32, "
+            "and per-budget Response-Greedy refits."
+        ),
+    )
     parser.add_argument("--verbose-queries", action="store_true")
     return parser
 
@@ -153,6 +168,20 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("routing transition endpoints must be requested budgets")
     if transition_pairs and not args.refit_response_greedy:
         raise ValueError("--routing-transition-pairs requires --refit-response-greedy")
+
+
+def _apply_mechanism_gate(args: argparse.Namespace) -> None:
+    if not args.mechanism_gate:
+        return
+    args.n_articles = 1
+    args.fit_seed = 0
+    args.query_config = "repeat"
+    args.queries_per_kv_head = 2048
+    args.budgets = (4, 8, 16, 32)
+    args.refit_response_greedy = True
+    args.fit_shared_value = False
+    args.fit_high_budget_beta_shared_value = False
+    args.routing_transition_pairs = ()
 
 
 def _select_layers(selector: str, global_layers: Sequence[int]) -> List[int]:
@@ -198,6 +227,7 @@ def _git_state() -> Dict[str, object]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    _apply_mechanism_gate(args)
     _validate_args(args)
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -218,12 +248,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     model, tokenizer = load_model_and_tokenizer(args.model_name, device=device, dtype=_dtype(args.dtype), max_model_len=args.max_model_len)
     sliding_layers, _ = get_sliding_layer_info(model)
     global_layers = [index for index in range(int(model.config.num_hidden_layers)) if index not in sliding_layers]
-    layers = _select_layers(args.layers, global_layers)
+    layers = (
+        [global_layers[len(global_layers) // 2]]
+        if args.mechanism_gate
+        else _select_layers(args.layers, global_layers)
+    )
     num_attention_heads = int(model.config.num_attention_heads)
     num_kv_heads = int(getattr(model.config, "num_key_value_heads", num_attention_heads))
     heads_per_kv_head = num_attention_heads // num_kv_heads
-    invalid_heads = [head for head in args.kv_heads if head < 0 or head >= num_kv_heads]
-    if invalid_heads or len(set(args.kv_heads)) != len(args.kv_heads):
+    selected_kv_heads = (
+        tuple(range(num_kv_heads)) if args.mechanism_gate else tuple(args.kv_heads)
+    )
+    invalid_heads = [head for head in selected_kv_heads if head < 0 or head >= num_kv_heads]
+    if invalid_heads or len(set(selected_kv_heads)) != len(selected_kv_heads):
         raise ValueError("invalid or duplicate KV heads")
     query_config = load_query_config(args.query_config)
     query_config.max_query_vectors_per_kv_head = args.queries_per_kv_head
@@ -232,6 +269,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     omp = OMPCompaction(nnls_iters=args.nnls_iters, nnls_lower_bound=args.nnls_lower_bound, nnls_upper_bound=args.nnls_upper_bound, c2_method="lsq", c2_ridge_lambda=0.0, c2_ridge_scale="fixed", k_choice=1, nnls_interval=1, drop_key_beta_cutoff=None, progressive_schedule=None)
 
     states: List[Dict] = []
+    comparison_records: List[Dict] = []
+    routing_diagnostics: List[Dict] = []
+    routing_paired_summary: List[Dict] = []
     transitions: List[Dict] = []
     metadata: List[Dict] = []
     audit_diagnostics: List[Dict] = []
@@ -254,7 +294,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         for layer_id in layers:
             keys_layer, bias_layer, values_layer = _layer_components(full_cache, layer_id)
-            for kv_head_id in args.kv_heads:
+            for kv_head_id in selected_kv_heads:
                 context = {"sample_id": article_id, "dataset_index": dataset_index, "fit_seed": args.fit_seed, "layer_id": layer_id, "kv_head_id": kv_head_id}
                 try:
                     full_k = _head_tensor(keys_layer, kv_head_id, "full_k")
@@ -359,6 +399,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                     result = run_omp_response_spectrum_audit(problem, omp, config, report)
                     states.extend([{**context, **record} for record in result.state_records])
+                    comparison_records.extend([{**context, **record} for record in result.comparison_records])
+                    routing_diagnostics.extend([{**context, **record} for record in result.routing_diagnostics])
                     transitions.extend([{**context, **record} for record in result.routing_transition_records])
                     metadata.append({**context, "budget_tokens": list(args.budgets), "qfit_rows": int(q_fit.shape[0]), "query_stats": _scalar_stats(query_stats), "diagnostics": result.diagnostics})
                     audit_diagnostics.append({**context, **result.diagnostics})
@@ -372,6 +414,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _write_jsonl(output_dir / "progress.jsonl", progress)
     _write_jsonl(output_dir / "state_records.jsonl", states)
     _write_csv(output_dir / "state_records.csv", states)
+    _write_jsonl(output_dir / "comparison_records.jsonl", comparison_records)
+    _write_csv(output_dir / "comparison_records.csv", comparison_records)
+    _write_jsonl(output_dir / "routing_diagnostics.jsonl", routing_diagnostics)
+    _write_csv(output_dir / "routing_diagnostics.csv", routing_diagnostics)
+    routing_paired_summary = build_routing_paired_summary(routing_diagnostics)
+    _write_jsonl(output_dir / "routing_paired_summary.jsonl", routing_paired_summary)
+    _write_csv(output_dir / "routing_paired_summary.csv", routing_paired_summary)
     if args.routing_transition_pairs:
         _write_jsonl(output_dir / "routing_transition_records.jsonl", transitions)
         _write_csv(output_dir / "routing_transition_records.csv", transitions)
@@ -380,13 +429,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     diagnostics = {
         "experiment": "omp_paper_response_spectrum_audit",
         "state_record_count": len(states),
+        "comparison_record_count": len(comparison_records),
+        "routing_diagnostic_count": len(routing_diagnostics),
+        "routing_paired_summary_count": len(routing_paired_summary),
         "routing_transition_record_count": len(transitions),
         "failure_count": len(failures),
         "tensor_artifacts_saved": False,
         "audit_diagnostics": audit_diagnostics,
     }
     (output_dir / "diagnostics.json").write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding="utf-8")
-    (output_dir / "run_config.json").write_text(json.dumps(_json_safe({"arguments": vars(args), "device": device, "layers": layers, "git": _git_state()}), ensure_ascii=False, indent=2), encoding="utf-8")
+    (output_dir / "run_config.json").write_text(json.dumps(_json_safe({"arguments": vars(args), "device": device, "layers": layers, "kv_heads": selected_kv_heads, "mechanism_gate": bool(args.mechanism_gate), "git": _git_state()}), ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[done] states={len(states)} failures={len(failures)} output={output_dir}", flush=True)
     return 0 if states and not failures else 1
 

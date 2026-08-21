@@ -17,6 +17,11 @@ from compaction.analysis.omp_response_spectrum import (
     _routing_transition_records,
     run_omp_response_spectrum_audit,
 )
+from compaction.analysis.routing_diagnostics import heldout_routing_records
+from scripts.run_omp_response_spectrum_audit import (
+    _apply_mechanism_gate,
+    build_parser,
+)
 import scripts.run_omp_response_spectrum_audit as runner
 
 
@@ -157,18 +162,19 @@ class OMPResponseSpectrumTest(unittest.TestCase):
         problem = make_problem(37)
         omp = FakeOMP()
         events = []
+        config = ResponseSpectrumConfig(
+            budgets=(1, 2, 3),
+            response_query_chunk=16,
+            beta_max_iter=1,
+            refit_response_greedy=True,
+            fit_shared_value=True,
+            fit_high_budget_beta_shared_value=True,
+            routing_transition_pairs=((1, 2), (2, 3)),
+        )
         result = run_omp_response_spectrum_audit(
             problem,
             omp,
-            ResponseSpectrumConfig(
-                budgets=(1, 2, 3),
-                response_query_chunk=16,
-                beta_max_iter=1,
-                refit_response_greedy=True,
-                fit_shared_value=True,
-                fit_high_budget_beta_shared_value=True,
-                routing_transition_pairs=((1, 2), (2, 3)),
-            ),
+            config,
             events.append,
         )
         self.assertEqual(omp.order_calls, 1)
@@ -178,6 +184,11 @@ class OMPResponseSpectrumTest(unittest.TestCase):
         self.assertTrue(all(row["response_greedy_high_budget_beta_shared_value_heldout_after_qfit_frozen"] for row in result.state_records))
         self.assertTrue(all(row["response_greedy_fit_sse"] >= 0.0 for row in result.state_records))
         self.assertTrue(all(row["response_greedy_validation_sse"] >= 0.0 for row in result.state_records))
+        self.assertEqual(len(result.comparison_records), 2 * len(config.budgets))
+        self.assertEqual(len(result.routing_diagnostics), 2 * len(config.budgets))
+        self.assertTrue(all(row["evaluation_split"] == "q_test" for row in result.comparison_records))
+        self.assertTrue(all("r_resp_fit" in row and "r_resp_test" in row for row in result.comparison_records))
+        self.assertTrue(all("delta_norm_y" in row for row in result.routing_diagnostics))
         self.assertEqual(len(result.routing_transition_records), 4)
         self.assertEqual(
             {(row["selection_method"], row["from_budget"], row["to_budget"])
@@ -207,6 +218,46 @@ class OMPResponseSpectrumTest(unittest.TestCase):
             max(index for index, stage in enumerate(stages) if stage == "routing_transition_complete"),
             first_validation,
         )
+
+    def test_routing_diagnostic_uses_full_scale_b_and_query_equal_mass(self):
+        problem = make_problem(37)
+        rows = heldout_routing_records(
+            sample_id=problem.sample_id,
+            layer_id=problem.layer_id,
+            kv_head_id=problem.kv_head_id,
+            method_id="omp",
+            method="OMP",
+            budget_index=0,
+            budget_tokens=1,
+            full_k=problem.full_k,
+            full_v=problem.full_v,
+            test_query_groups=problem.test_query_groups,
+            indices=(0,),
+            beta=torch.zeros(1),
+            deployed_value=problem.full_v[:1],
+            epsilon=1e-12,
+        )
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertGreaterEqual(row["e_mass_query_equal"], 0.0)
+        self.assertGreaterEqual(row["e_mass_zfull_squared_weighted"], 0.0)
+        self.assertLess(row["max_abs_b_row_sum_minus_m"], 1e-5)
+        self.assertLess(row["max_abs_a_row_sum_minus_one"], 1e-5)
+        self.assertLess(row["max_abs_a_minus_m_inverse_b"], 1e-5)
+        self.assertTrue(math.isfinite(row["delta_norm_y"]))
+        self.assertTrue(math.isfinite(row["l_deploy_test"]))
+
+    def test_mechanism_gate_freezes_response_greedy_protocol(self):
+        args = build_parser().parse_args([
+            "--output-dir", "out", "--mechanism-gate", "--budgets", "1,2",
+            "--fit-seed", "9", "--query-config", "self-study",
+        ])
+        _apply_mechanism_gate(args)
+        self.assertEqual(args.n_articles, 1)
+        self.assertEqual(args.fit_seed, 0)
+        self.assertEqual(args.query_config, "repeat")
+        self.assertEqual(args.budgets, (4, 8, 16, 32))
+        self.assertTrue(args.refit_response_greedy)
 
     def test_routing_transition_uses_new_beta_tail_and_oracle_rank_cutoff(self):
         problem = make_problem(23)

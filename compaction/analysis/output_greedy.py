@@ -1,9 +1,13 @@
-"""Mass-OMP versus mass-screened output-greedy Key-order audit.
+"""Mass-OMP versus mass-screened Output-Greedy Key-order audit.
 
 The experiment in this module deliberately isolates Key support selection.
 Both arms use the same mass least-squares-with-clamp beta fit and the same
 closed-form Value least-squares fit at every evaluated prefix.  Held-out
 queries are read only after the complete Q-fit trajectory has been frozen.
+
+Optional Hybrid trajectories share an Output-Greedy prefix, then resume
+Mass-OMP from that prefix by recomputing the mass residual.  They never splice
+in a suffix from the canonical Mass-OMP order.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ ProgressCallback = Callable[[str], None]
 
 MASS_METHOD_ID = "mass_omp"
 MASS_METHOD_NAME = "Mass-OMP"
+HYBRID_FULL_GAIN_MIN_RELATIVE = 0.01
 
 
 @dataclass(frozen=True)
@@ -38,6 +43,7 @@ class OutputGreedyConfig:
 
     budgets: Tuple[int, ...] = (4, 8, 16, 32)
     candidate_pool_size: int = 32
+    hybrid_cutoffs: Tuple[int, ...] = ()
     near_tie_relative_tolerance: float = 1e-6
     epsilon: float = 1e-12
 
@@ -51,7 +57,18 @@ class OutputGreedyConfig:
             raise ValueError("candidate_pool_size must be positive")
         if self.near_tie_relative_tolerance < 0 or self.epsilon <= 0:
             raise ValueError("invalid numerical tolerances")
+        hybrid_cutoffs = tuple(int(value) for value in self.hybrid_cutoffs)
+        if any(
+            left >= right
+            for left, right in zip(hybrid_cutoffs, hybrid_cutoffs[1:])
+        ):
+            raise ValueError("hybrid_cutoffs must be strictly increasing")
+        if any(cutoff < 2 or cutoff > budgets[-1] for cutoff in hybrid_cutoffs):
+            raise ValueError(
+                "hybrid_cutoffs must lie in [2, maximum budget]"
+            )
         object.__setattr__(self, "budgets", budgets)
+        object.__setattr__(self, "hybrid_cutoffs", hybrid_cutoffs)
 
     @property
     def output_method_id(self) -> str:
@@ -61,6 +78,18 @@ class OutputGreedyConfig:
     def output_method_name(self) -> str:
         return (
             "Mass-Screened Output-Greedy "
+            f"(Top-{self.candidate_pool_size})"
+        )
+
+    def hybrid_method_id(self, cutoff: int) -> str:
+        return (
+            f"og_through_{int(cutoff)}_omp_tail_top"
+            f"{self.candidate_pool_size}"
+        )
+
+    def hybrid_method_name(self, cutoff: int) -> str:
+        return (
+            f"Output-Greedy Through {int(cutoff)}, Then Mass-OMP "
             f"(Top-{self.candidate_pool_size})"
         )
 
@@ -84,6 +113,7 @@ class OutputGreedyResult:
 
     method_records: List[Dict]
     candidate_records: List[Dict]
+    trajectory_records: List[Dict]
     support_overlap: List[Dict]
     diagnostics: Dict
     orders: Dict[str, Tuple[int, ...]]
@@ -299,6 +329,171 @@ def _stable_mass_candidates(
     return result
 
 
+def _continue_mass_omp_order(
+    dictionary: torch.Tensor,
+    target_mass: torch.Tensor,
+    initial_support: Sequence[int],
+    maximum_budget: int,
+    omp: OMPCompaction,
+) -> Tuple[Tuple[int, ...], List[Dict]]:
+    """Resume eager one-Key Mass-OMP from an already selected prefix.
+
+    This deliberately recomputes the mass least-squares weights and residual
+    at every step.  It must not reuse a suffix from another trajectory.  The
+    candidate choice follows the controlled `OMPCompaction` path (`topk` with
+    `k_choice=1`) so it can be checked against the canonical OMP order.
+    """
+
+    support = [int(index) for index in initial_support]
+    if not support:
+        raise ValueError("initial_support must contain the shared first Key")
+    if len(set(support)) != len(support):
+        raise ValueError("initial_support must contain unique Keys")
+    if any(index < 0 or index >= dictionary.shape[1] for index in support):
+        raise ValueError("initial_support contains an out-of-range Key")
+    if len(support) > maximum_budget:
+        raise ValueError("initial_support exceeds maximum_budget")
+
+    records: List[Dict] = []
+    while len(support) < maximum_budget:
+        support_before = tuple(support)
+        weights = _fit_mass_weights(dictionary, target_mass, support_before, omp)
+        current_mass = dictionary[:, list(support_before)] @ weights.float()
+        residual = target_mass - current_mass
+        scores = dictionary.T @ residual
+        masked = scores.detach().clone()
+        selected_tensor = torch.tensor(
+            support_before, dtype=torch.long, device=masked.device
+        )
+        masked[selected_tensor] = -float("inf")
+        if not bool(torch.isfinite(masked).any().item()):
+            raise RuntimeError("Mass-OMP continuation ran out of candidate Keys")
+        # Match OMPCompaction._select_keys_omp for k_choice=1.
+        _, chosen_tensor = torch.topk(masked, 1, largest=True)
+        chosen = int(chosen_tensor.item())
+        step = len(support_before) + 1
+        support.append(chosen)
+        records.append(
+            {
+                "step": int(step),
+                "support_size_before": int(len(support_before)),
+                "support_hash_before": support_digest(support_before),
+                "selected_token_index": chosen,
+                "support_hash_after": support_digest(support),
+                "candidate_mass_score": float(scores[chosen].item()),
+                "mass_residual_sse_before": float(
+                    residual.double().square().sum().item()
+                ),
+                "mass_residual_l2_before": float(residual.double().norm().item()),
+                "selection_rule": "mass_omp",
+                "recomputed_from_current_support": True,
+            }
+        )
+    return tuple(support), records
+
+
+def _first_trajectory_record(
+    method_id: str,
+    first_key: int,
+    target_mass: torch.Tensor,
+    cutoff: Optional[int],
+) -> Dict:
+    """Record the shared canonical first Key once per emitted trajectory."""
+
+    initial_sse = float(target_mass.double().square().sum().item())
+    return {
+        "trajectory_method_id": method_id,
+        "step": 1,
+        "support_size_before": 0,
+        "support_hash_before": support_digest(()),
+        "selected_token_index": int(first_key),
+        "support_hash_after": support_digest((int(first_key),)),
+        "candidate_mass_score": None,
+        "mass_residual_sse_before": initial_sse,
+        "mass_residual_l2_before": math.sqrt(initial_sse),
+        "selection_rule": "shared_first_mass_omp",
+        "recomputed_from_current_support": False,
+        "output_aware": False,
+        "hybrid_cutoff": cutoff,
+        "is_post_switch_step": False,
+        "selection_split": "q_fit",
+    }
+
+
+def _decorate_mass_trajectory_records(
+    method_id: str,
+    records: Sequence[Mapping],
+    cutoff: Optional[int],
+    selection_rule: str,
+) -> List[Dict]:
+    """Attach method-level Hybrid provenance to mass-continuation records."""
+
+    decorated = []
+    for row in records:
+        decorated.append(
+            {
+                **dict(row),
+                "trajectory_method_id": method_id,
+                "selection_rule": selection_rule,
+                "output_aware": False,
+                "hybrid_cutoff": cutoff,
+                "is_post_switch_step": (
+                    cutoff is not None and int(row["step"]) > int(cutoff)
+                ),
+                "selection_split": "q_fit",
+            }
+        )
+    return decorated
+
+
+def _output_trajectory_records(
+    method_id: str,
+    first_key: int,
+    order: Sequence[int],
+    candidate_records: Sequence[Mapping],
+    target_mass: torch.Tensor,
+    maximum_budget: int,
+    cutoff: Optional[int],
+    selection_rule: str,
+) -> List[Dict]:
+    """Collapse the chosen Output-Greedy candidate at each step into a trace."""
+
+    records = [_first_trajectory_record(method_id, first_key, target_mass, cutoff)]
+    for step in range(2, maximum_budget + 1):
+        selected = [
+            row
+            for row in candidate_records
+            if int(row["step"]) == step and bool(row["selected_by_output"])
+        ]
+        if len(selected) != 1:
+            raise AssertionError(
+                f"expected one Output-Greedy selection at step {step}, got {len(selected)}"
+            )
+        row = selected[0]
+        records.append(
+            {
+                "trajectory_method_id": method_id,
+                "step": int(step),
+                "support_size_before": int(row["support_size_before"]),
+                "support_hash_before": row["support_hash_before"],
+                "selected_token_index": int(row["candidate_token_index"]),
+                "support_hash_after": support_digest(order[:step]),
+                "candidate_mass_score": row["candidate_mass_score"],
+                "candidate_output_loss_fit": row["candidate_output_loss_fit"],
+                "candidate_output_rank": row["candidate_output_rank"],
+                "mass_residual_sse_before": row["mass_residual_sse_before"],
+                "mass_residual_l2_before": row["mass_residual_l2_before"],
+                "selection_rule": selection_rule,
+                "recomputed_from_current_support": True,
+                "output_aware": True,
+                "hybrid_cutoff": cutoff,
+                "is_post_switch_step": False,
+                "selection_split": "q_fit",
+            }
+        )
+    return records
+
+
 def _output_greedy_order(
     dictionary: torch.Tensor,
     target_mass: torch.Tensor,
@@ -321,6 +516,8 @@ def _output_greedy_order(
             dictionary[:, list(support)] @ current.weights.float()
         )
         residual = target_mass - current_mass
+        mass_residual_sse = float(residual.double().square().sum().item())
+        mass_residual_l2 = float(residual.double().norm().item())
         mass_scores_all = dictionary.T @ residual
         candidates = _stable_mass_candidates(
             mass_scores_all, support, config.candidate_pool_size
@@ -416,6 +613,8 @@ def _output_greedy_order(
                     "candidate_pool_size": int(len(candidates)),
                     "candidate_pool_requested": int(config.candidate_pool_size),
                     "candidate_mass_score": mass_scores[position],
+                    "mass_residual_sse_before": mass_residual_sse,
+                    "mass_residual_l2_before": mass_residual_l2,
                     "candidate_mass_rank": int(mass_rank_by_position[position]),
                     "candidate_output_loss_fit": output_losses[position],
                     "candidate_output_rank": int(output_rank_by_position[position]),
@@ -542,6 +741,8 @@ def _method_record(
     qfit_digest: str,
     qfit_multiset_digest: str,
     epsilon: float,
+    hybrid_cutoff: Optional[int] = None,
+    is_full_output_greedy: bool = False,
 ) -> Dict:
     test = _test_metrics(problem, fit, epsilon)
     l_test = test["l_output_test"]
@@ -574,6 +775,12 @@ def _method_record(
         "strict_elastic": False,
         "budget_specific_beta": True,
         "budget_specific_value": True,
+        "hybrid_cutoff": hybrid_cutoff,
+        "is_full_output_greedy": bool(is_full_output_greedy),
+        "is_hybrid": hybrid_cutoff is not None,
+        "post_switch_evaluation": (
+            hybrid_cutoff is not None and int(budget) > int(hybrid_cutoff)
+        ),
     }
 
 
@@ -658,14 +865,31 @@ def run_output_greedy_audit(
         progress("selecting canonical Mass-OMP order")
     mass_order = tuple(
         omp.get_full_selection_order(
-            problem.full_k,
-            problem.q_fit,
+            # Keep the canonical Mass-OMP path in the same FP32 dictionary
+            # domain used by candidate screening, beta fitting, and Hybrid
+            # continuation.  This makes the continuation equivalence check a
+            # real algorithmic invariant rather than a BF16-matmul artifact.
+            problem.full_k.float(),
+            problem.q_fit.float(),
             max_keys=maximum_budget,
             attention_bias=problem.attention_bias_fit,
         )
     )
     if len(mass_order) != maximum_budget or len(set(mass_order)) != maximum_budget:
         raise RuntimeError("Mass-OMP did not return a unique full-length order")
+
+    continued_mass_order, mass_tail_records = _continue_mass_omp_order(
+        dictionary,
+        target_mass,
+        mass_order[:1],
+        maximum_budget,
+        omp,
+    )
+    if continued_mass_order != mass_order:
+        raise RuntimeError(
+            "Mass-OMP continuation from the canonical first Key did not "
+            "reproduce the canonical Mass-OMP order"
+        )
 
     if progress is not None:
         progress("selecting mass-screened Output-Greedy order")
@@ -682,13 +906,41 @@ def run_output_greedy_audit(
     if len(set(output_order)) != maximum_budget:
         raise RuntimeError("Output-Greedy returned duplicate Keys")
 
+    hybrid_orders: Dict[str, Tuple[int, ...]] = {}
+    hybrid_tail_records: Dict[str, List[Dict]] = {}
+    for cutoff in config.hybrid_cutoffs:
+        method_id = config.hybrid_method_id(cutoff)
+        hybrid_order, tail_records = _continue_mass_omp_order(
+            dictionary,
+            target_mass,
+            output_order[:cutoff],
+            maximum_budget,
+            omp,
+        )
+        if hybrid_order[:cutoff] != output_order[:cutoff]:
+            raise AssertionError("Hybrid Output-Greedy prefix changed unexpectedly")
+        if len(set(hybrid_order)) != maximum_budget:
+            raise RuntimeError("Hybrid trajectory returned duplicate Keys")
+        hybrid_orders[method_id] = hybrid_order
+        hybrid_tail_records[method_id] = tail_records
+
     states: Dict[Tuple[str, int], _SupportFit] = {}
     method_records: List[Dict] = []
-    method_specs = (
-        (MASS_METHOD_ID, MASS_METHOD_NAME, mass_order),
-        (config.output_method_id, config.output_method_name, output_order),
-    )
-    for method_id, method_name, order in method_specs:
+    method_specs = [
+        (MASS_METHOD_ID, MASS_METHOD_NAME, mass_order, None, False),
+        *(
+            (
+                config.hybrid_method_id(cutoff),
+                config.hybrid_method_name(cutoff),
+                hybrid_orders[config.hybrid_method_id(cutoff)],
+                cutoff,
+                False,
+            )
+            for cutoff in config.hybrid_cutoffs
+        ),
+        (config.output_method_id, config.output_method_name, output_order, None, True),
+    ]
+    for method_id, method_name, order, hybrid_cutoff, is_full_output_greedy in method_specs:
         for budget in config.budgets:
             fit = _fit_support(
                 dictionary,
@@ -709,8 +961,55 @@ def run_output_greedy_audit(
                     qfit_hash,
                     qfit_multiset_hash,
                     config.epsilon,
+                    hybrid_cutoff=hybrid_cutoff,
+                    is_full_output_greedy=is_full_output_greedy,
                 )
             )
+
+    trajectory_records = [
+        _first_trajectory_record(
+            MASS_METHOD_ID, mass_order[0], target_mass, cutoff=None
+        ),
+        *_decorate_mass_trajectory_records(
+            MASS_METHOD_ID,
+            mass_tail_records,
+            cutoff=None,
+            selection_rule="mass_omp",
+        ),
+        *_output_trajectory_records(
+            config.output_method_id,
+            mass_order[0],
+            output_order,
+            candidate_records,
+            target_mass,
+            maximum_budget,
+            cutoff=None,
+            selection_rule="output_greedy",
+        ),
+    ]
+    for cutoff in config.hybrid_cutoffs:
+        method_id = config.hybrid_method_id(cutoff)
+        hybrid_order = hybrid_orders[method_id]
+        trajectory_records.extend(
+            _output_trajectory_records(
+                method_id,
+                mass_order[0],
+                hybrid_order,
+                candidate_records,
+                target_mass,
+                cutoff,
+                cutoff=cutoff,
+                selection_rule="output_greedy_prefix_reused",
+            )
+        )
+        trajectory_records.extend(
+            _decorate_mass_trajectory_records(
+                method_id,
+                hybrid_tail_records[method_id],
+                cutoff=cutoff,
+                selection_rule="mass_omp_tail",
+            )
+        )
 
     overlap = _support_overlap_records(
         problem, mass_order, output_order, config.budgets
@@ -723,16 +1022,28 @@ def run_output_greedy_audit(
         "qfit_multiset_digest": qfit_multiset_hash,
     }
     candidate_records = [{**common, **row} for row in candidate_records]
+    trajectory_records = [{**common, **row} for row in trajectory_records]
     diagnostics = {
         **common,
         "mass_method_id": MASS_METHOD_ID,
         "output_method_id": config.output_method_id,
         "candidate_pool_size": config.candidate_pool_size,
+        "mass_selection_precision": "fp32_dictionary",
+        "hybrid_cutoffs": list(config.hybrid_cutoffs),
+        "hybrid_method_ids": [
+            config.hybrid_method_id(cutoff) for cutoff in config.hybrid_cutoffs
+        ],
         "maximum_budget": maximum_budget,
         "candidate_evaluation_count": len(candidate_records),
+        "trajectory_record_count": len(trajectory_records),
         "shared_first_key": int(mass_order[0]),
         "mass_order_unique": len(set(mass_order)) == maximum_budget,
         "output_order_unique": len(set(output_order)) == maximum_budget,
+        "mass_continuation_matches_canonical": True,
+        "hybrid_orders_unique": all(
+            len(set(order)) == maximum_budget
+            for order in hybrid_orders.values()
+        ),
         "qtest_read_only_after_qfit_freeze": True,
         "strict_elastic": False,
         "scalar_records_only": True,
@@ -740,9 +1051,14 @@ def run_output_greedy_audit(
     return OutputGreedyResult(
         method_records=method_records,
         candidate_records=candidate_records,
+        trajectory_records=trajectory_records,
         support_overlap=overlap,
         diagnostics=diagnostics,
-        orders={MASS_METHOD_ID: mass_order, config.output_method_id: output_order},
+        orders={
+            MASS_METHOD_ID: mass_order,
+            **hybrid_orders,
+            config.output_method_id: output_order,
+        },
         states=states,
     )
 
@@ -876,13 +1192,269 @@ def build_output_greedy_paired_summary(
     return [*pair_rows, *seed_rows, *budget_rows]
 
 
+def _relative_gain(
+    baseline: Optional[float],
+    candidate: Optional[float],
+    epsilon: float,
+) -> Optional[float]:
+    if baseline is None or candidate is None:
+        return None
+    return (float(baseline) - float(candidate)) / max(
+        float(baseline), epsilon
+    )
+
+
+def _prefix_overlap(left: Mapping, right: Mapping) -> Optional[float]:
+    """Return set overlap for two equal-budget method records."""
+
+    left_text = left.get("support_indices")
+    right_text = right.get("support_indices")
+    if left_text is None or right_text is None:
+        return None
+    left_indices = {int(value) for value in str(left_text).split(",") if value}
+    right_indices = {int(value) for value in str(right_text).split(",") if value}
+    if not left_indices and not right_indices:
+        return 1.0
+    return len(left_indices & right_indices) / max(len(left_indices | right_indices), 1)
+
+
+def build_hybrid_summary(
+    method_records: Sequence[Mapping],
+    full_gain_min_relative: float = HYBRID_FULL_GAIN_MIN_RELATIVE,
+    epsilon: float = 1e-12,
+) -> List[Dict]:
+    """Summarize Hybrid retention against Mass-OMP and Full Output-Greedy.
+
+    Gains are positive when a method improves Q-test or Q-fit output error over
+    Mass-OMP.  Retention is intentionally reported only after a Hybrid has
+    switched to its Mass-OMP tail and when Full Output-Greedy has a material
+    (>1% by default) gain, avoiding a small-denominator ratio.
+    """
+
+    if full_gain_min_relative <= 0:
+        raise ValueError("full_gain_min_relative must be positive")
+    unit_fields = (
+        "sample_id",
+        "dataset_index",
+        "layer_id",
+        "kv_head_id",
+        "fit_seed",
+    )
+    paired_fields = (*unit_fields, "budget_tokens")
+    method_groups = _group_rows(method_records, paired_fields)
+    pair_rows: List[Dict] = []
+    for key, rows in sorted(method_groups.items(), key=lambda item: str(item[0])):
+        by_method = {str(row["method_id"]): row for row in rows}
+        mass = by_method.get(MASS_METHOD_ID)
+        full_output = [
+            row for row in rows if bool(row.get("is_full_output_greedy"))
+        ]
+        if mass is None or len(full_output) != 1:
+            continue
+        full_output_row = full_output[0]
+        for hybrid in rows:
+            cutoff = hybrid.get("hybrid_cutoff")
+            if cutoff is None:
+                continue
+            cutoff = int(cutoff)
+            budget = int(hybrid["budget_tokens"])
+            post_switch = budget > cutoff
+            full_gain_fit = _relative_gain(
+                mass.get("l_output_fit"), full_output_row.get("l_output_fit"), epsilon
+            )
+            hybrid_gain_fit = _relative_gain(
+                mass.get("l_output_fit"), hybrid.get("l_output_fit"), epsilon
+            )
+            full_gain_test = _relative_gain(
+                mass.get("l_output_test"), full_output_row.get("l_output_test"), epsilon
+            )
+            hybrid_gain_test = _relative_gain(
+                mass.get("l_output_test"), hybrid.get("l_output_test"), epsilon
+            )
+            retention_valid = (
+                post_switch
+                and full_gain_test is not None
+                and full_gain_test > full_gain_min_relative
+            )
+            fit_retention_valid = (
+                post_switch
+                and full_gain_fit is not None
+                and full_gain_fit > full_gain_min_relative
+            )
+            pair_rows.append(
+                {
+                    "record_type": "hybrid_pair_unit",
+                    **{field: value for field, value in zip(paired_fields, key)},
+                    "mass_method_id": MASS_METHOD_ID,
+                    "full_output_method_id": full_output_row["method_id"],
+                    "hybrid_method_id": hybrid["method_id"],
+                    "hybrid_cutoff": cutoff,
+                    "is_post_switch_budget": post_switch,
+                    "mass_l_output_fit": mass.get("l_output_fit"),
+                    "full_output_l_output_fit": full_output_row.get("l_output_fit"),
+                    "hybrid_l_output_fit": hybrid.get("l_output_fit"),
+                    "mass_l_output_test": mass.get("l_output_test"),
+                    "full_output_l_output_test": full_output_row.get("l_output_test"),
+                    "hybrid_l_output_test": hybrid.get("l_output_test"),
+                    "full_output_gain_fit_relative": full_gain_fit,
+                    "hybrid_gain_fit_relative": hybrid_gain_fit,
+                    "full_output_gain_test_relative": full_gain_test,
+                    "hybrid_gain_test_relative": hybrid_gain_test,
+                    "full_output_gain_min_relative": full_gain_min_relative,
+                    "retention_fit_denominator_valid": fit_retention_valid,
+                    "retention_test_denominator_valid": retention_valid,
+                    "hybrid_retention_fit": (
+                        None
+                        if not fit_retention_valid
+                        else hybrid_gain_fit / full_gain_fit
+                    ),
+                    "hybrid_retention_test": (
+                        None
+                        if not retention_valid
+                        else hybrid_gain_test / full_gain_test
+                    ),
+                    "hybrid_beats_mass_test": (
+                        hybrid_gain_test is not None and hybrid_gain_test > 0.0
+                    ),
+                    "full_output_beats_mass_test": (
+                        full_gain_test is not None and full_gain_test > 0.0
+                    ),
+                    "mass_hybrid_prefix_overlap": _prefix_overlap(mass, hybrid),
+                    "full_output_hybrid_prefix_overlap": _prefix_overlap(
+                        full_output_row, hybrid
+                    ),
+                    "hybrid_matches_full_output_prefix": (
+                        tuple(str(hybrid.get("support_indices", "")).split(","))
+                        == tuple(
+                            str(full_output_row.get("support_indices", "")).split(",")
+                        )
+                    ),
+                    "paired": True,
+                }
+            )
+
+    seed_fields = (
+        "sample_id",
+        "dataset_index",
+        "layer_id",
+        "fit_seed",
+        "budget_tokens",
+        "hybrid_cutoff",
+    )
+    seed_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(pair_rows, seed_fields).items(), key=lambda item: str(item[0])
+    ):
+        post_switch = bool(rows[0]["is_post_switch_budget"])
+        full_gain_test = _median(
+            row["full_output_gain_test_relative"] for row in rows
+        )
+        hybrid_gain_test = _median(
+            row["hybrid_gain_test_relative"] for row in rows
+        )
+        full_gain_fit = _median(
+            row["full_output_gain_fit_relative"] for row in rows
+        )
+        hybrid_gain_fit = _median(
+            row["hybrid_gain_fit_relative"] for row in rows
+        )
+        test_retention_valid = (
+            post_switch
+            and full_gain_test is not None
+            and full_gain_test > full_gain_min_relative
+        )
+        fit_retention_valid = (
+            post_switch
+            and full_gain_fit is not None
+            and full_gain_fit > full_gain_min_relative
+        )
+        seed_rows.append(
+            {
+                "record_type": "hybrid_seed_head_median",
+                **{field: value for field, value in zip(seed_fields, key)},
+                "is_post_switch_budget": post_switch,
+                "paired_head_count": len(rows),
+                "head_median_full_output_gain_fit_relative": full_gain_fit,
+                "head_median_hybrid_gain_fit_relative": hybrid_gain_fit,
+                "head_median_full_output_gain_test_relative": full_gain_test,
+                "head_median_hybrid_gain_test_relative": hybrid_gain_test,
+                "head_median_retention_fit_denominator_valid": fit_retention_valid,
+                "head_median_retention_test_denominator_valid": test_retention_valid,
+                "head_median_hybrid_retention_fit": (
+                    None
+                    if not fit_retention_valid
+                    else hybrid_gain_fit / full_gain_fit
+                ),
+                "head_median_hybrid_retention_test": (
+                    None
+                    if not test_retention_valid
+                    else hybrid_gain_test / full_gain_test
+                ),
+                "head_median_hybrid_beats_mass_test": (
+                    hybrid_gain_test is not None and hybrid_gain_test > 0.0
+                ),
+            }
+        )
+
+    cell_fields = (
+        "sample_id",
+        "dataset_index",
+        "layer_id",
+        "budget_tokens",
+        "hybrid_cutoff",
+    )
+    cell_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(seed_rows, cell_fields).items(), key=lambda item: str(item[0])
+    ):
+        test_retentions = [
+            row["head_median_hybrid_retention_test"] for row in rows
+        ]
+        positive_seed_count = sum(
+            bool(row["head_median_hybrid_beats_mass_test"]) for row in rows
+        )
+        cell_rows.append(
+            {
+                "record_type": "hybrid_budget_seed_summary",
+                **{field: value for field, value in zip(cell_fields, key)},
+                "is_post_switch_budget": bool(rows[0]["is_post_switch_budget"]),
+                "seed_count": len(rows),
+                "valid_retention_seed_count": sum(
+                    value is not None for value in test_retentions
+                ),
+                "positive_hybrid_gain_seed_count": int(positive_seed_count),
+                "at_least_two_of_three_hybrid_gain_positive": (
+                    len(rows) == 3 and positive_seed_count >= 2
+                ),
+                "median_seed_head_median_full_output_gain_fit_relative": _median(
+                    row["head_median_full_output_gain_fit_relative"] for row in rows
+                ),
+                "median_seed_head_median_hybrid_gain_fit_relative": _median(
+                    row["head_median_hybrid_gain_fit_relative"] for row in rows
+                ),
+                "median_seed_head_median_full_output_gain_test_relative": _median(
+                    row["head_median_full_output_gain_test_relative"] for row in rows
+                ),
+                "median_seed_head_median_hybrid_gain_test_relative": _median(
+                    row["head_median_hybrid_gain_test_relative"] for row in rows
+                ),
+                "median_seed_head_median_hybrid_retention_test": _median(
+                    test_retentions
+                ),
+            }
+        )
+    return [*pair_rows, *seed_rows, *cell_rows]
+
+
 __all__ = [
+    "HYBRID_FULL_GAIN_MIN_RELATIVE",
     "MASS_METHOD_ID",
     "MASS_METHOD_NAME",
     "OutputGreedyConfig",
     "OutputGreedyProblem",
     "OutputGreedyResult",
     "TestQueryGroup",
+    "build_hybrid_summary",
     "build_output_greedy_paired_summary",
     "run_output_greedy_audit",
     "support_digest",

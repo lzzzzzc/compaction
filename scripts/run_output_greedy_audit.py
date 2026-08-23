@@ -20,9 +20,11 @@ import torch
 
 from compaction.algorithms.omp import OMPCompaction
 from compaction.analysis.output_greedy import (
+    HYBRID_FULL_GAIN_MIN_RELATIVE,
     OutputGreedyConfig,
     OutputGreedyProblem,
     TestQueryGroup,
+    build_hybrid_summary,
     build_output_greedy_paired_summary,
     run_output_greedy_audit,
     tensor_digest,
@@ -54,12 +56,16 @@ DEFAULT_SEEDS = (0, 1, 2)
 OUTPUT_FILES = {
     "candidate_records.csv",
     "candidate_records.jsonl",
+    "trajectory_records.csv",
+    "trajectory_records.jsonl",
     "support_overlap.csv",
     "support_overlap.jsonl",
     "method_records.csv",
     "method_records.jsonl",
     "paired_summary.csv",
     "paired_summary.jsonl",
+    "hybrid_summary.csv",
+    "hybrid_summary.jsonl",
     "sample_metadata.jsonl",
     "diagnostics.jsonl",
     "gate_summary.json",
@@ -89,6 +95,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--budgets", type=_comma_ints, default=DEFAULT_BUDGETS)
     parser.add_argument("--candidate-pool-size", type=int, default=32)
     parser.add_argument(
+        "--hybrid-cutoffs",
+        type=_comma_ints,
+        default=(),
+        help=(
+            "Comma-separated Output-Greedy prefix lengths for Hybrid "
+            "Output-Greedy-then-Mass-OMP trajectories."
+        ),
+    )
+    parser.add_argument(
         "--near-tie-relative-tolerance", type=float, default=1e-6
     )
     parser.add_argument("--nnls-iters", type=int, default=0)
@@ -103,7 +118,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="bfloat16",
     )
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument(
+    gate_group = parser.add_mutually_exclusive_group()
+    gate_group.add_argument(
         "--mechanism-gate",
         action="store_true",
         help=(
@@ -111,12 +127,21 @@ def build_parser() -> argparse.ArgumentParser:
             "three-Q-fit-seed, budgets 4,8,16,32, Top-32 configuration."
         ),
     )
+    gate_group.add_argument(
+        "--early-hybrid-gate",
+        action="store_true",
+        help=(
+            "Freeze the one-article/layer-18/all-heads, three-Q-fit-seed, "
+            "budgets 4,8,16, Top-32 Early Output-Greedy Hybrid smoke "
+            "configuration with cutoffs 2,4,8."
+        ),
+    )
     parser.add_argument("--verbose-queries", action="store_true")
     return parser
 
 
 def _apply_mechanism_gate(args: argparse.Namespace) -> None:
-    if not args.mechanism_gate:
+    if not args.mechanism_gate and not args.early_hybrid_gate:
         return
     args.start_article = 0
     args.n_articles = 1
@@ -127,10 +152,15 @@ def _apply_mechanism_gate(args: argparse.Namespace) -> None:
     args.kv_heads = "all"
     args.query_config = "repeat"
     args.queries_per_kv_head = 2048
-    args.budgets = DEFAULT_BUDGETS
     args.candidate_pool_size = 32
     args.near_tie_relative_tolerance = 1e-6
     args.nnls_iters = 0
+    if args.early_hybrid_gate:
+        args.budgets = (4, 8, 16)
+        args.hybrid_cutoffs = (2, 4, 8)
+    else:
+        args.budgets = DEFAULT_BUDGETS
+        args.hybrid_cutoffs = ()
 
 
 def _validate_args(args: argparse.Namespace) -> None:
@@ -151,6 +181,14 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("budgets must be strictly increasing and larger than one")
     if args.candidate_pool_size <= 0:
         raise ValueError("candidate-pool-size must be positive")
+    hybrid_cutoffs = tuple(int(value) for value in args.hybrid_cutoffs)
+    if any(
+        left >= right
+        for left, right in zip(hybrid_cutoffs, hybrid_cutoffs[1:])
+    ):
+        raise ValueError("hybrid-cutoffs must be strictly increasing")
+    if any(cutoff < 2 or cutoff > budgets[-1] for cutoff in hybrid_cutoffs):
+        raise ValueError("hybrid-cutoffs must lie in [2, maximum budget]")
     if args.near_tie_relative_tolerance < 0:
         raise ValueError("near-tie-relative-tolerance must be non-negative")
     if args.nnls_iters != 0:
@@ -266,7 +304,39 @@ def _gate_summary(
         and all_test_within_one_percent
     )
 
-    by_budget = {int(row["budget_tokens"]): row for row in budget_rows}
+    budget_groups: Dict[int, List[Mapping]] = {}
+    for row in budget_rows:
+        budget_groups.setdefault(int(row["budget_tokens"]), []).append(row)
+    budget_cell_summaries = []
+    for budget, rows in sorted(budget_groups.items()):
+        test_values = [
+            row.get("median_seed_head_median_delta_output_test_relative")
+            for row in rows
+        ]
+        direction_cells = sum(
+            bool(row.get("at_least_two_of_three_test_directions_negative"))
+            for row in rows
+        )
+        budget_cell_summaries.append(
+            {
+                "budget_tokens": budget,
+                "cell_count": len(rows),
+                "median_seed_head_median_delta_output_fit_relative": _finite_median(
+                    row.get("median_seed_head_median_delta_output_fit_relative")
+                    for row in rows
+                ),
+                "median_seed_head_median_delta_output_test_relative": _finite_median(
+                    test_values
+                ),
+                "negative_direction_cell_count": int(direction_cells),
+                "majority_cells_at_least_two_of_three_negative": (
+                    direction_cells * 2 >= len(rows)
+                ),
+            }
+        )
+    by_budget = {
+        int(row["budget_tokens"]): row for row in budget_cell_summaries
+    }
     early_opportunity = any(
         budget in by_budget
         and by_budget[budget].get(
@@ -279,11 +349,7 @@ def _gate_summary(
             ]
         )
         <= -0.02
-        and bool(
-            by_budget[budget][
-                "at_least_two_of_three_test_directions_negative"
-            ]
-        )
+        and bool(by_budget[budget]["majority_cells_at_least_two_of_three_negative"])
         for budget in (4, 8)
     )
     high_budget_not_reversed = all(
@@ -323,6 +389,9 @@ def _gate_summary(
         conclusion = "different_but_output_equivalent_supports"
     else:
         conclusion = "inconclusive"
+    median_ao_at_32 = _finite_median(
+        row.get("ao_at_32") for row in support_overlap
+    )
     return {
         "experiment": f"mass_omp_vs_output_greedy_top{candidate_pool_size}",
         "execution_complete": len(failures) == 0 and qfit_distinct,
@@ -330,7 +399,9 @@ def _gate_summary(
         "qfit_realizations_complete_and_distinct": qfit_distinct,
         "qfit_row_multiset_digest_checks": digest_checks,
         "median_candidate_mass_output_spearman": median_spearman,
-        "median_conditional_ao_at_32": median_ao,
+        "median_conditional_ao_at_max_budget": median_ao,
+        "median_conditional_ao_at_32": median_ao_at_32,
+        "budget_cell_summaries": budget_cell_summaries,
         "all_paired_qtest_deltas_within_one_percent": all_test_within_one_percent,
         "proxy_good_gate": proxy_good,
         "selector_opportunity_gate": selector_opportunity,
@@ -339,6 +410,182 @@ def _gate_summary(
         "top64_saturation_evaluated": False,
         "conclusion": conclusion,
         "strict_elastic": False,
+    }
+
+
+def _early_hybrid_gate(
+    hybrid_summary: Sequence[Mapping],
+    execution_complete: bool,
+    n_articles: int,
+    selected_layers: Sequence[int],
+    early_hybrid_smoke: bool,
+    expected_unit_count: int,
+    observed_unit_count: int,
+) -> Optional[Dict]:
+    """Apply the preregistered early-output-aware Hybrid decision gate."""
+
+    cell_rows = [
+        row
+        for row in hybrid_summary
+        if row.get("record_type") == "hybrid_budget_seed_summary"
+    ]
+    if not cell_rows:
+        return None
+
+    primary_cutoff = 4
+    primary_budget = 16
+    b8_budget = 8
+    expected_cells = 1 if early_hybrid_smoke else n_articles * len(selected_layers)
+    primary_rows = [
+        row
+        for row in cell_rows
+        if int(row["hybrid_cutoff"]) == primary_cutoff
+        and int(row["budget_tokens"]) == primary_budget
+        and bool(row["is_post_switch_budget"])
+    ]
+    b8_rows = [
+        row
+        for row in cell_rows
+        if int(row["hybrid_cutoff"]) == primary_cutoff
+        and int(row["budget_tokens"]) == b8_budget
+        and bool(row["is_post_switch_budget"])
+    ]
+    primary_full_gains = [
+        row.get("median_seed_head_median_full_output_gain_test_relative")
+        for row in primary_rows
+    ]
+    primary_hybrid_gains = [
+        row.get("median_seed_head_median_hybrid_gain_test_relative")
+        for row in primary_rows
+    ]
+    primary_retentions = [
+        row.get("median_seed_head_median_hybrid_retention_test")
+        for row in primary_rows
+    ]
+    b8_hybrid_gains = [
+        row.get("median_seed_head_median_hybrid_gain_test_relative")
+        for row in b8_rows
+    ]
+    observed_primary_cells = len(primary_rows)
+    observed_b8_cells = len(b8_rows)
+    base = {
+        "enabled": True,
+        "mode": "smoke" if early_hybrid_smoke else "formal",
+        "primary_cutoff": primary_cutoff,
+        "primary_budget": primary_budget,
+        "full_gain_min_relative": HYBRID_FULL_GAIN_MIN_RELATIVE,
+        "expected_primary_cell_count": expected_cells,
+        "observed_primary_cell_count": observed_primary_cells,
+        "observed_b8_cell_count": observed_b8_cells,
+        "expected_unit_count": int(expected_unit_count),
+        "observed_unit_count": int(observed_unit_count),
+        "median_primary_full_output_gain_test_relative": _finite_median(
+            primary_full_gains
+        ),
+        "median_primary_hybrid_gain_test_relative": _finite_median(
+            primary_hybrid_gains
+        ),
+        "median_primary_hybrid_retention_test": _finite_median(
+            primary_retentions
+        ),
+        "median_b8_hybrid_gain_test_relative": _finite_median(
+            b8_hybrid_gains
+        ),
+        "primary_positive_hybrid_cell_count": sum(
+            value is not None and float(value) > 0.0
+            for value in primary_hybrid_gains
+        ),
+        "valid_primary_retention_cell_count": sum(
+            value is not None for value in primary_retentions
+        ),
+    }
+    if (
+        not execution_complete
+        or observed_unit_count != expected_unit_count
+        or observed_primary_cells != expected_cells
+        or observed_b8_cells != expected_cells
+    ):
+        return {
+            **base,
+            "passed": False,
+            "status": "execution_incomplete",
+            "recommendation": "repair_runner_or_rerun_same_protocol",
+        }
+
+    all_primary_have_full_gap = all(
+        value is not None and float(value) > HYBRID_FULL_GAIN_MIN_RELATIVE
+        for value in primary_full_gains
+    )
+    if not all_primary_have_full_gap:
+        return {
+            **base,
+            "passed": False,
+            "status": "inconclusive_no_full_og_gap",
+            "recommendation": "do_not_interpret_retention_or_scale_hybrid",
+        }
+
+    if early_hybrid_smoke:
+        primary = primary_rows[0]
+        b8 = b8_rows[0]
+        passes = (
+            primary.get("median_seed_head_median_hybrid_retention_test") is not None
+            and float(primary["median_seed_head_median_hybrid_retention_test"])
+            >= 0.70
+            and int(primary["positive_hybrid_gain_seed_count"]) >= 2
+            and b8.get("median_seed_head_median_hybrid_gain_test_relative") is not None
+            and float(b8["median_seed_head_median_hybrid_gain_test_relative"]) >= 0.0
+        )
+        return {
+            **base,
+            "through4_positive_hybrid_gain_seed_count": int(
+                primary["positive_hybrid_gain_seed_count"]
+            ),
+            "through4_b8_nonreversed": bool(
+                b8.get("median_seed_head_median_hybrid_gain_test_relative") is not None
+                and float(b8["median_seed_head_median_hybrid_gain_test_relative"])
+                >= 0.0
+            ),
+            "passed": passes,
+            "status": "pass" if passes else "fail",
+            "recommendation": (
+                "run_formal_five_article_hybrid_scale"
+                if passes
+                else "stop_early_hybrid_and_run_mass_refit_greedy"
+            ),
+        }
+
+    layer_medians = {}
+    for layer_id in selected_layers:
+        layer_medians[int(layer_id)] = _finite_median(
+            row.get("median_seed_head_median_hybrid_gain_test_relative")
+            for row in primary_rows
+            if int(row["layer_id"]) == int(layer_id)
+        )
+    median_retention = _finite_median(primary_retentions)
+    median_b8_gain = _finite_median(b8_hybrid_gains)
+    passes = (
+        sum(value is not None and float(value) > 0.0 for value in primary_hybrid_gains)
+        >= 12
+        and median_retention is not None
+        and median_retention >= 0.70
+        and all(
+            value is not None and float(value) > 0.0
+            for value in layer_medians.values()
+        )
+        and median_b8_gain is not None
+        and median_b8_gain >= 0.0
+    )
+    return {
+        **base,
+        "required_positive_primary_cell_count": 12,
+        "layer_median_primary_hybrid_gains": layer_medians,
+        "passed": passes,
+        "status": "pass" if passes else "fail",
+        "recommendation": (
+            "plan_strict_zero_refit_elastic_validation"
+            if passes
+            else "stop_early_hybrid_and_run_mass_refit_greedy"
+        ),
     }
 
 
@@ -416,10 +663,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     config = OutputGreedyConfig(
         budgets=tuple(args.budgets),
         candidate_pool_size=args.candidate_pool_size,
+        hybrid_cutoffs=tuple(args.hybrid_cutoffs),
         near_tie_relative_tolerance=args.near_tie_relative_tolerance,
     )
 
     candidate_records: List[Dict] = []
+    trajectory_records: List[Dict] = []
     support_overlap: List[Dict] = []
     method_records: List[Dict] = []
     diagnostics: List[Dict] = []
@@ -596,6 +845,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             {**row, **provenance}
                             for row in result.candidate_records
                         )
+                        trajectory_records.extend(
+                            {**row, **provenance}
+                            for row in result.trajectory_records
+                        )
                         support_overlap.extend(
                             {
                                 **row,
@@ -623,6 +876,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 "original_token_length": original_length,
                                 "budgets": list(args.budgets),
                                 "candidate_pool_size": args.candidate_pool_size,
+                                "hybrid_cutoffs": list(args.hybrid_cutoffs),
                                 "n_fit_queries": int(q_fit.shape[0]),
                                 "qfit_digest": qfit_hash,
                                 "qfit_multiset_digest": qfit_multiset_hash,
@@ -672,6 +926,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     paired_summary = build_output_greedy_paired_summary(
         method_records, candidate_records, support_overlap
     )
+    hybrid_summary = build_hybrid_summary(method_records)
     gate_summary = _gate_summary(
         paired_summary,
         candidate_records,
@@ -681,15 +936,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.seeds,
         args.candidate_pool_size,
     )
+    early_hybrid_gate = None
+    if {2, 4, 8}.issubset(set(config.hybrid_cutoffs)):
+        observed_unit_count = len(
+            {
+                (
+                    row.get("sample_id"),
+                    row.get("dataset_index"),
+                    row.get("layer_id"),
+                    row.get("kv_head_id"),
+                    row.get("fit_seed"),
+                )
+                for row in method_records
+            }
+        )
+        early_hybrid_gate = _early_hybrid_gate(
+            hybrid_summary,
+            execution_complete=bool(gate_summary["execution_complete"]),
+            n_articles=len(articles),
+            selected_layers=selected_layers,
+            early_hybrid_smoke=bool(args.early_hybrid_gate),
+            expected_unit_count=(
+                len(articles) * len(selected_layers) * len(selected_heads) * len(args.seeds)
+            ),
+            observed_unit_count=observed_unit_count,
+        )
+    gate_summary["early_hybrid_gate"] = early_hybrid_gate
+    if early_hybrid_gate is not None:
+        gate_summary["conclusion"] = (
+            f"early_hybrid_{early_hybrid_gate['status']}"
+        )
 
     _write_jsonl(output_dir / "candidate_records.jsonl", candidate_records)
     _write_csv(output_dir / "candidate_records.csv", candidate_records)
+    _write_jsonl(output_dir / "trajectory_records.jsonl", trajectory_records)
+    _write_csv(output_dir / "trajectory_records.csv", trajectory_records)
     _write_jsonl(output_dir / "support_overlap.jsonl", support_overlap)
     _write_csv(output_dir / "support_overlap.csv", support_overlap)
     _write_jsonl(output_dir / "method_records.jsonl", method_records)
     _write_csv(output_dir / "method_records.csv", method_records)
     _write_jsonl(output_dir / "paired_summary.jsonl", paired_summary)
     _write_csv(output_dir / "paired_summary.csv", paired_summary)
+    _write_jsonl(output_dir / "hybrid_summary.jsonl", hybrid_summary)
+    _write_csv(output_dir / "hybrid_summary.csv", hybrid_summary)
     _write_jsonl(output_dir / "sample_metadata.jsonl", sample_metadata)
     _write_jsonl(output_dir / "diagnostics.jsonl", diagnostics)
     _write_jsonl(output_dir / "failures.jsonl", failures)
@@ -698,15 +987,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         encoding="utf-8",
     )
     run_config = {
-        "experiment": "mass_omp_vs_output_greedy",
+        "experiment": (
+            "mass_omp_vs_output_greedy_early_hybrid"
+            if config.hybrid_cutoffs
+            else "mass_omp_vs_output_greedy"
+        ),
         "arguments": vars(args),
         "device": device,
         "layers": selected_layers,
         "kv_heads": selected_heads,
         "method_ids": [
             "mass_omp",
-            f"output_greedy_top{args.candidate_pool_size}",
+            *[
+                config.hybrid_method_id(cutoff)
+                for cutoff in config.hybrid_cutoffs
+            ],
+            config.output_method_id,
         ],
+        "hybrid_cutoffs": list(config.hybrid_cutoffs),
         "mass_solver": "lstsq_clamp",
         "value_solver": "ordinary_lstsq",
         "strict_elastic": False,
@@ -719,7 +1017,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _validate_scalar_output_dir(output_dir)
     _progress(
         f"[done] method_records={len(method_records)} "
-        f"candidate_records={len(candidate_records)} failures={len(failures)} "
+        f"candidate_records={len(candidate_records)} "
+        f"trajectory_records={len(trajectory_records)} "
+        f"hybrid_summary={len(hybrid_summary)} failures={len(failures)} "
         f"conclusion={gate_summary['conclusion']}"
     )
     return 0 if gate_summary["execution_complete"] else 1

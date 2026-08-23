@@ -5,19 +5,27 @@ import torch
 
 from compaction.algorithms.omp import OMPCompaction
 from compaction.analysis.output_greedy import (
+    HYBRID_FULL_GAIN_MIN_RELATIVE,
     MASS_METHOD_ID,
     OutputGreedyConfig,
     OutputGreedyProblem,
     TestQueryGroup,
+    _continue_mass_omp_order,
     _fit_support,
     _output_greedy_order,
     _positive_dictionary,
+    build_hybrid_summary,
     build_output_greedy_paired_summary,
     run_output_greedy_audit,
     tensor_digest,
     tensor_row_multiset_digest,
 )
-from scripts.run_output_greedy_audit import _apply_mechanism_gate, build_parser
+from scripts.run_output_greedy_audit import (
+    _apply_mechanism_gate,
+    _early_hybrid_gate,
+    _gate_summary,
+    build_parser,
+)
 
 
 def make_omp() -> OMPCompaction:
@@ -128,8 +136,73 @@ class OutputGreedyCoreTest(unittest.TestCase):
             all(row["forced_shared_first_excluded"] for row in result.support_overlap)
         )
 
+    def test_hybrid_prefix_reuse_tail_and_candidate_count(self):
+        baseline = run_output_greedy_audit(
+            make_problem(17),
+            make_omp(),
+            OutputGreedyConfig(budgets=(2, 3, 4), candidate_pool_size=3),
+        )
+        config = OutputGreedyConfig(
+            budgets=(2, 3, 4), candidate_pool_size=3, hybrid_cutoffs=(2, 4)
+        )
+        result = run_output_greedy_audit(make_problem(17), make_omp(), config)
+        output_order = result.orders[config.output_method_id]
+        through_two = result.orders[config.hybrid_method_id(2)]
+        through_four = result.orders[config.hybrid_method_id(4)]
+        self.assertEqual(through_two[:2], output_order[:2])
+        self.assertEqual(through_four, output_order)
+        self.assertEqual(len(result.candidate_records), len(baseline.candidate_records))
+        self.assertTrue(result.diagnostics["mass_continuation_matches_canonical"])
+        self.assertEqual(
+            len(result.trajectory_records),
+            4 * config.budgets[-1],
+        )
+        tail = [
+            row
+            for row in result.trajectory_records
+            if row["trajectory_method_id"] == config.hybrid_method_id(2)
+            and row["step"] > 2
+        ]
+        self.assertTrue(tail)
+        self.assertTrue(all(row["selection_rule"] == "mass_omp_tail" for row in tail))
+        self.assertTrue(all(row["recomputed_from_current_support"] for row in tail))
+        self.assertTrue(
+            all(
+                not isinstance(value, torch.Tensor)
+                for row in result.trajectory_records
+                for value in row.values()
+            )
+        )
+
+    def test_mass_tail_recomputes_instead_of_splicing_canonical_suffix(self):
+        dictionary = torch.tensor(
+            [
+                [1.0724611, 1.9058810, 0.3739033, 1.9024339, 0.6924798, 0.9043202],
+                [1.6726349, 0.8774784, 1.1442280, 0.1523623, 1.5316749, 1.1224723],
+                [0.7264903, 1.5980146, 0.6760702, 0.9616459, 0.3546792, 0.8659147],
+                [0.4865650, 0.5983953, 1.5256929, 0.6327766, 1.0218629, 1.9634007],
+                [1.9271487, 1.4771008, 1.1283311, 0.6260933, 0.4052388, 1.9428583],
+                [1.0805303, 0.3201447, 1.2846305, 1.5756979, 1.2647063, 1.8428656],
+            ]
+        )
+        target_mass = dictionary.sum(dim=1)
+        canonical, _ = _continue_mass_omp_order(
+            dictionary, target_mass, (5,), 5, make_omp()
+        )
+        alternate, tail = _continue_mass_omp_order(
+            dictionary, target_mass, (5, 0), 5, make_omp()
+        )
+        spliced = (5, 0, *canonical[2:])
+        self.assertEqual(canonical[0], 5)
+        self.assertEqual(alternate[:2], (5, 0))
+        self.assertNotEqual(alternate, spliced)
+        self.assertEqual(tail[0]["support_size_before"], 2)
+        self.assertTrue(tail[0]["recomputed_from_current_support"])
+
     def test_qtest_changes_do_not_change_support_beta_or_fit_value(self):
-        config = OutputGreedyConfig(budgets=(2, 3), candidate_pool_size=3)
+        config = OutputGreedyConfig(
+            budgets=(2, 3), candidate_pool_size=3, hybrid_cutoffs=(2,)
+        )
         first = run_output_greedy_audit(make_problem(5, 0.0), make_omp(), config)
         second = run_output_greedy_audit(make_problem(5, 7.0), make_omp(), config)
         self.assertEqual(first.orders, second.orders)
@@ -177,6 +250,13 @@ class OutputGreedyCoreTest(unittest.TestCase):
                 places=10,
             )
             self.assertTrue(math.isfinite(row["output_cosine_similarity"]))
+
+    def test_hybrid_config_rejects_invalid_cutoffs(self):
+        for cutoffs in ((2, 2), (3, 2), (1,), (5,)):
+            with self.assertRaises(ValueError):
+                OutputGreedyConfig(
+                    budgets=(2, 3, 4), candidate_pool_size=3, hybrid_cutoffs=cutoffs
+                )
 
 
 class OutputGreedySummaryAndCliTest(unittest.TestCase):
@@ -236,6 +316,206 @@ class OutputGreedySummaryAndCliTest(unittest.TestCase):
         self.assertEqual(args.budgets, (4, 8, 16, 32))
         self.assertEqual(args.candidate_pool_size, 32)
         self.assertEqual(args.queries_per_kv_head, 2048)
+        self.assertEqual(args.hybrid_cutoffs, ())
+
+    def test_early_hybrid_gate_freezes_smoke_protocol(self):
+        args = build_parser().parse_args(
+            [
+                "--output-dir",
+                "out",
+                "--early-hybrid-gate",
+                "--start-article",
+                "9",
+                "--budgets",
+                "2,3",
+                "--hybrid-cutoffs",
+                "3",
+            ]
+        )
+        _apply_mechanism_gate(args)
+        self.assertEqual(args.n_articles, 1)
+        self.assertEqual(args.layers, "18")
+        self.assertEqual(args.budgets, (4, 8, 16))
+        self.assertEqual(args.hybrid_cutoffs, (2, 4, 8))
+        self.assertEqual(args.candidate_pool_size, 32)
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(
+                [
+                    "--output-dir",
+                    "out",
+                    "--mechanism-gate",
+                    "--early-hybrid-gate",
+                ]
+            )
+
+    def test_hybrid_summary_retention_and_post_switch_filter(self):
+        base = {
+            "sample_id": "toy",
+            "dataset_index": 0,
+            "layer_id": 18,
+            "kv_head_id": 0,
+            "fit_seed": 0,
+            "budget_tokens": 4,
+            "support_indices": "0,1,2,3",
+            "l_output_fit": 1.0,
+            "l_output_test": 1.0,
+        }
+        methods = [
+            {**base, "method_id": "mass_omp", "is_full_output_greedy": False, "hybrid_cutoff": None},
+            {**base, "method_id": "output_greedy_top3", "l_output_fit": 0.8, "l_output_test": 0.8, "is_full_output_greedy": True, "hybrid_cutoff": None},
+            {**base, "method_id": "og_through_2_omp_tail_top3", "l_output_fit": 0.86, "l_output_test": 0.86, "is_full_output_greedy": False, "hybrid_cutoff": 2},
+        ]
+        summary = build_hybrid_summary(methods)
+        pair = next(row for row in summary if row["record_type"] == "hybrid_pair_unit")
+        self.assertAlmostEqual(pair["full_output_gain_test_relative"], 0.2)
+        self.assertAlmostEqual(pair["hybrid_gain_test_relative"], 0.14)
+        self.assertTrue(pair["retention_test_denominator_valid"])
+        self.assertAlmostEqual(pair["hybrid_retention_test"], 0.7)
+
+        at_cutoff = [
+            {**row, "budget_tokens": 2}
+            for row in methods
+        ]
+        filtered = build_hybrid_summary(at_cutoff)
+        filtered_pair = next(
+            row for row in filtered if row["record_type"] == "hybrid_pair_unit"
+        )
+        self.assertFalse(filtered_pair["is_post_switch_budget"])
+        self.assertFalse(filtered_pair["retention_test_denominator_valid"])
+        self.assertIsNone(filtered_pair["hybrid_retention_test"])
+
+        weak_full = [
+            {**row, "l_output_test": 0.995}
+            if row["is_full_output_greedy"]
+            else dict(row)
+            for row in methods
+        ]
+        weak_pair = next(
+            row
+            for row in build_hybrid_summary(weak_full)
+            if row["record_type"] == "hybrid_pair_unit"
+        )
+        self.assertLess(
+            weak_pair["full_output_gain_test_relative"],
+            HYBRID_FULL_GAIN_MIN_RELATIVE,
+        )
+        self.assertFalse(weak_pair["retention_test_denominator_valid"])
+
+    def test_early_hybrid_gate_and_multi_cell_base_gate(self):
+        smoke_rows = [
+            {
+                "record_type": "hybrid_budget_seed_summary",
+                "sample_id": "toy",
+                "dataset_index": 0,
+                "layer_id": 18,
+                "budget_tokens": 8,
+                "hybrid_cutoff": 4,
+                "is_post_switch_budget": True,
+                "median_seed_head_median_full_output_gain_test_relative": 0.10,
+                "median_seed_head_median_hybrid_gain_test_relative": 0.02,
+                "median_seed_head_median_hybrid_retention_test": 0.20,
+                "positive_hybrid_gain_seed_count": 2,
+            },
+            {
+                "record_type": "hybrid_budget_seed_summary",
+                "sample_id": "toy",
+                "dataset_index": 0,
+                "layer_id": 18,
+                "budget_tokens": 16,
+                "hybrid_cutoff": 4,
+                "is_post_switch_budget": True,
+                "median_seed_head_median_full_output_gain_test_relative": 0.10,
+                "median_seed_head_median_hybrid_gain_test_relative": 0.07,
+                "median_seed_head_median_hybrid_retention_test": 0.70,
+                "positive_hybrid_gain_seed_count": 2,
+            },
+        ]
+        gate = _early_hybrid_gate(
+            smoke_rows,
+            execution_complete=True,
+            n_articles=1,
+            selected_layers=(18,),
+            early_hybrid_smoke=True,
+            expected_unit_count=24,
+            observed_unit_count=24,
+        )
+        self.assertTrue(gate["passed"])
+        self.assertEqual(gate["status"], "pass")
+        no_gap_rows = [dict(row) for row in smoke_rows]
+        no_gap_rows[1]["median_seed_head_median_full_output_gain_test_relative"] = 0.005
+        no_gap = _early_hybrid_gate(
+            no_gap_rows,
+            execution_complete=True,
+            n_articles=1,
+            selected_layers=(18,),
+            early_hybrid_smoke=True,
+            expected_unit_count=24,
+            observed_unit_count=24,
+        )
+        self.assertEqual(no_gap["status"], "inconclusive_no_full_og_gap")
+
+        formal_rows = []
+        for article_index in range(5):
+            for layer_id in (6, 18, 30):
+                for budget, hybrid_gain in ((8, 0.02), (16, 0.07)):
+                    formal_rows.append(
+                        {
+                            "record_type": "hybrid_budget_seed_summary",
+                            "sample_id": f"article_{article_index}",
+                            "dataset_index": article_index,
+                            "layer_id": layer_id,
+                            "budget_tokens": budget,
+                            "hybrid_cutoff": 4,
+                            "is_post_switch_budget": True,
+                            "median_seed_head_median_full_output_gain_test_relative": 0.10,
+                            "median_seed_head_median_hybrid_gain_test_relative": hybrid_gain,
+                            "median_seed_head_median_hybrid_retention_test": 0.70,
+                            "positive_hybrid_gain_seed_count": 3,
+                        }
+                    )
+        formal_gate = _early_hybrid_gate(
+            formal_rows,
+            execution_complete=True,
+            n_articles=5,
+            selected_layers=(6, 18, 30),
+            early_hybrid_smoke=False,
+            expected_unit_count=360,
+            observed_unit_count=360,
+        )
+        self.assertTrue(formal_gate["passed"])
+        self.assertEqual(formal_gate["status"], "pass")
+
+        incomplete = _gate_summary(
+            [
+                {
+                    "record_type": "budget_seed_summary",
+                    "sample_id": "a",
+                    "dataset_index": 0,
+                    "layer_id": 6,
+                    "budget_tokens": 4,
+                    "median_seed_head_median_delta_output_fit_relative": -0.03,
+                    "median_seed_head_median_delta_output_test_relative": -0.03,
+                    "at_least_two_of_three_test_directions_negative": True,
+                },
+                {
+                    "record_type": "budget_seed_summary",
+                    "sample_id": "b",
+                    "dataset_index": 1,
+                    "layer_id": 18,
+                    "budget_tokens": 4,
+                    "median_seed_head_median_delta_output_fit_relative": -0.01,
+                    "median_seed_head_median_delta_output_test_relative": -0.01,
+                    "at_least_two_of_three_test_directions_negative": False,
+                },
+            ],
+            [],
+            [],
+            [],
+            {("a", 0, 6, 0): {0: "digest"}},
+            (0,),
+            32,
+        )
+        self.assertEqual(incomplete["budget_cell_summaries"][0]["cell_count"], 2)
 
 
 if __name__ == "__main__":

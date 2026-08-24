@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Run Mass-OMP, Post-Refit-Mass, and Output-Greedy selector audits."""
+"""Run Mass-OMP, VP-Routing, Post-Refit-Mass, and Output-Greedy audits."""
 
 from __future__ import annotations
 
@@ -21,12 +21,14 @@ import torch
 from compaction.algorithms.omp import OMPCompaction
 from compaction.analysis.output_greedy import (
     HYBRID_FULL_GAIN_MIN_RELATIVE,
+    VP_FULL_GAIN_MIN_RELATIVE,
     OutputGreedyConfig,
     OutputGreedyProblem,
     TestQueryGroup,
     build_hybrid_summary,
     build_mass_selector_gap_summary,
     build_output_greedy_paired_summary,
+    build_vp_routing_summary,
     run_output_greedy_audit,
     tensor_digest,
     tensor_row_multiset_digest,
@@ -59,6 +61,10 @@ OUTPUT_FILES = {
     "candidate_records.jsonl",
     "mass_refit_candidate_records.csv",
     "mass_refit_candidate_records.jsonl",
+    "vp_candidate_records.csv",
+    "vp_candidate_records.jsonl",
+    "selector_timing_records.csv",
+    "selector_timing_records.jsonl",
     "trajectory_records.csv",
     "trajectory_records.jsonl",
     "support_overlap.csv",
@@ -71,6 +77,8 @@ OUTPUT_FILES = {
     "hybrid_summary.jsonl",
     "selector_gap_summary.csv",
     "selector_gap_summary.jsonl",
+    "vp_routing_summary.csv",
+    "vp_routing_summary.jsonl",
     "sample_metadata.jsonl",
     "diagnostics.jsonl",
     "gate_summary.json",
@@ -106,6 +114,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Add an independent Top-k trajectory that selects the candidate "
             "with minimum post-refit unnormalized mass relative SSE."
+        ),
+    )
+    parser.add_argument(
+        "--vp-routing",
+        action="store_true",
+        help=(
+            "Add independent Frozen-VP and Rerouting-VP Top-k trajectories "
+            "with frozen old beta during candidate scoring."
         ),
     )
     parser.add_argument(
@@ -159,6 +175,14 @@ def build_parser() -> argparse.ArgumentParser:
             "Output-Greedy selector-gap smoke configuration."
         ),
     )
+    gate_group.add_argument(
+        "--vp-routing-gate",
+        action="store_true",
+        help=(
+            "Freeze the one-article/layer-18/all-heads, three-Q-fit-seed, "
+            "budgets 4,8,16, Top-32 fixed-budget VP-Routing smoke."
+        ),
+    )
     parser.add_argument("--verbose-queries", action="store_true")
     return parser
 
@@ -168,6 +192,7 @@ def _apply_mechanism_gate(args: argparse.Namespace) -> None:
         not args.mechanism_gate
         and not args.early_hybrid_gate
         and not args.mass_selector_gap_gate
+        and not args.vp_routing_gate
     ):
         return
     args.start_article = 0
@@ -183,10 +208,11 @@ def _apply_mechanism_gate(args: argparse.Namespace) -> None:
     args.near_tie_relative_tolerance = 1e-6
     args.nnls_iters = 0
     args.post_refit_mass_greedy = bool(args.mass_selector_gap_gate)
+    args.vp_routing = bool(args.vp_routing_gate)
     if args.early_hybrid_gate:
         args.budgets = (4, 8, 16)
         args.hybrid_cutoffs = (2, 4, 8)
-    elif args.mass_selector_gap_gate:
+    elif args.mass_selector_gap_gate or args.vp_routing_gate:
         args.budgets = (4, 8, 16)
         args.hybrid_cutoffs = ()
     else:
@@ -740,6 +766,175 @@ def _mass_selector_gap_gate(
     }
 
 
+def _vp_routing_gate(
+    vp_summary: Sequence[Mapping],
+    execution_complete: bool,
+    expected_unit_count: int,
+    observed_unit_count: int,
+) -> Dict:
+    """Classify the preregistered fixed-budget VP-Routing smoke."""
+
+    budget_rows = [
+        row
+        for row in vp_summary
+        if row.get("record_type") == "vp_budget_seed_summary"
+    ]
+    by_budget = {int(row["budget_tokens"]): row for row in budget_rows}
+    primary = by_budget.get(16)
+    all_band_rows = [
+        row
+        for row in vp_summary
+        if row.get("record_type") == "vp_candidate_band_seed_summary"
+        and row.get("step_band") == "all_2_16"
+    ]
+    candidate = all_band_rows[0] if len(all_band_rows) == 1 else None
+    timing_rows = [
+        row
+        for row in vp_summary
+        if row.get("record_type") == "vp_timing_seed_summary"
+    ]
+    timing = timing_rows[0] if len(timing_rows) == 1 else None
+    base = {
+        "enabled": True,
+        "mode": "smoke",
+        "primary_budget": 16,
+        "full_gain_min_relative": VP_FULL_GAIN_MIN_RELATIVE,
+        "strong_recovery_min": 0.70,
+        "partial_recovery_min": 0.50,
+        "local_top4_recall_min": 0.75,
+        "local_normalized_regret_max": 0.25,
+        "required_valid_recovery_seed_count": 2,
+        "required_positive_gain_seed_count": 2,
+        "expected_unit_count": int(expected_unit_count),
+        "observed_unit_count": int(observed_unit_count),
+        "budget_summaries": {
+            str(budget): {
+                "median_full_output_gain_test_relative": row.get(
+                    "median_seed_head_median_full_output_gain_test_relative"
+                ),
+                "median_frozen_vp_gain_test_relative": row.get(
+                    "median_seed_head_median_frozen_vp_gain_test_relative"
+                ),
+                "median_rerouting_vp_gain_test_relative": row.get(
+                    "median_seed_head_median_rerouting_vp_gain_test_relative"
+                ),
+                "median_frozen_vp_recovery_test": row.get(
+                    "median_seed_frozen_vp_recovery_test"
+                ),
+                "median_rerouting_vp_recovery_test": row.get(
+                    "median_seed_rerouting_vp_recovery_test"
+                ),
+            }
+            for budget, row in sorted(by_budget.items())
+        },
+    }
+    if (
+        not execution_complete
+        or observed_unit_count != expected_unit_count
+        or primary is None
+        or candidate is None
+        or timing is None
+    ):
+        return {
+            **base,
+            "classified": False,
+            "status": "execution_incomplete",
+            "recommendation": "repair_runner_or_rerun_same_protocol",
+        }
+
+    valid_seed_count = int(primary["valid_recovery_seed_count"])
+    frozen_positive = int(primary["positive_frozen_vp_gain_seed_count"])
+    rerouting_positive = int(primary["positive_rerouting_vp_gain_seed_count"])
+    frozen_recovery = primary.get("median_seed_frozen_vp_recovery_test")
+    rerouting_recovery = primary.get("median_seed_rerouting_vp_recovery_test")
+    primary_fields = {
+        "valid_recovery_seed_count": valid_seed_count,
+        "positive_frozen_vp_gain_seed_count": frozen_positive,
+        "positive_rerouting_vp_gain_seed_count": rerouting_positive,
+        "median_primary_full_output_gain_test_relative": primary.get(
+            "median_seed_head_median_full_output_gain_test_relative"
+        ),
+        "median_primary_frozen_vp_gain_test_relative": primary.get(
+            "median_seed_head_median_frozen_vp_gain_test_relative"
+        ),
+        "median_primary_rerouting_vp_gain_test_relative": primary.get(
+            "median_seed_head_median_rerouting_vp_gain_test_relative"
+        ),
+        "median_primary_frozen_vp_recovery_test": frozen_recovery,
+        "median_primary_rerouting_vp_recovery_test": rerouting_recovery,
+        "median_frozen_vp_output_top4_recall": candidate.get(
+            "median_seed_head_median_frozen_vp_output_top4_recall"
+        ),
+        "median_rerouting_vp_output_top4_recall": candidate.get(
+            "median_seed_head_median_rerouting_vp_output_top4_recall"
+        ),
+        "median_frozen_vp_normalized_regret": candidate.get(
+            "median_seed_head_median_frozen_vp_normalized_regret"
+        ),
+        "median_rerouting_vp_normalized_regret": candidate.get(
+            "median_seed_head_median_rerouting_vp_normalized_regret"
+        ),
+        "median_frozen_vp_speedup_vs_output": timing.get(
+            "median_seed_head_median_frozen_vp_speedup_vs_output"
+        ),
+        "median_rerouting_vp_speedup_vs_output": timing.get(
+            "median_seed_head_median_rerouting_vp_speedup_vs_output"
+        ),
+    }
+    if valid_seed_count < 2:
+        return {
+            **base,
+            **primary_fields,
+            "classified": False,
+            "status": "inconclusive_no_full_og_gap",
+            "recommendation": "do_not_judge_vp_without_output_greedy_headroom",
+        }
+
+    def at_least(value, threshold: float) -> bool:
+        return value is not None and float(value) >= threshold
+
+    def at_most(value, threshold: float) -> bool:
+        return value is not None and float(value) <= threshold
+
+    frozen_viable = at_least(frozen_recovery, 0.50) and frozen_positive >= 2
+    rerouting_viable = (
+        at_least(rerouting_recovery, 0.50) and rerouting_positive >= 2
+    )
+    frozen_local_good = at_least(
+        primary_fields["median_frozen_vp_output_top4_recall"], 0.75
+    ) and at_most(primary_fields["median_frozen_vp_normalized_regret"], 0.25)
+    rerouting_local_good = at_least(
+        primary_fields["median_rerouting_vp_output_top4_recall"], 0.75
+    ) and at_most(
+        primary_fields["median_rerouting_vp_normalized_regret"], 0.25
+    )
+
+    if frozen_viable:
+        if at_least(frozen_recovery, 0.70):
+            status = "frozen_vp_strong"
+        else:
+            status = "frozen_vp_partial"
+        recommendation = "advance_frozen_vp_to_medium_scale_fixed_budget"
+    elif rerouting_viable:
+        status = "softmax_rerouting_required"
+        recommendation = "retain_softmax_rerouting_and_reduce_its_value_lsq_cost"
+    elif frozen_local_good or rerouting_local_good:
+        status = "path_divergence_detected"
+        recommendation = "study_compounding_selection_error_before_scale_up"
+    else:
+        status = "vp_proxy_fail"
+        recommendation = "add_beta_refit_or_higher_order_routing_terms"
+    return {
+        **base,
+        **primary_fields,
+        "classified": True,
+        "status": status,
+        "frozen_local_proxy_good": frozen_local_good,
+        "rerouting_local_proxy_good": rerouting_local_good,
+        "recommendation": recommendation,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     _apply_mechanism_gate(args)
@@ -817,12 +1012,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         include_post_refit_mass_greedy=bool(
             args.post_refit_mass_greedy
         ),
+        include_vp_routing=bool(args.vp_routing),
         hybrid_cutoffs=tuple(args.hybrid_cutoffs),
         near_tie_relative_tolerance=args.near_tie_relative_tolerance,
     )
 
     candidate_records: List[Dict] = []
     mass_refit_candidate_records: List[Dict] = []
+    vp_candidate_records: List[Dict] = []
+    selector_timing_records: List[Dict] = []
     trajectory_records: List[Dict] = []
     support_overlap: List[Dict] = []
     method_records: List[Dict] = []
@@ -1004,6 +1202,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             {**row, **provenance}
                             for row in result.mass_refit_candidate_records
                         )
+                        vp_candidate_records.extend(
+                            {**row, **provenance}
+                            for row in result.vp_candidate_records
+                        )
+                        selector_timing_records.extend(
+                            {**row, **provenance}
+                            for row in result.selector_timing_records
+                        )
                         trajectory_records.extend(
                             {**row, **provenance}
                             for row in result.trajectory_records
@@ -1038,6 +1244,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 "include_post_refit_mass_greedy": bool(
                                     args.post_refit_mass_greedy
                                 ),
+                                "include_vp_routing": bool(args.vp_routing),
                                 "hybrid_cutoffs": list(args.hybrid_cutoffs),
                                 "n_fit_queries": int(q_fit.shape[0]),
                                 "qfit_digest": qfit_hash,
@@ -1091,6 +1298,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     hybrid_summary = build_hybrid_summary(method_records)
     selector_gap_summary = build_mass_selector_gap_summary(
         method_records, mass_refit_candidate_records
+    )
+    vp_routing_summary = build_vp_routing_summary(
+        method_records,
+        candidate_records,
+        vp_candidate_records,
+        selector_timing_records,
     )
     gate_summary = _gate_summary(
         paired_summary,
@@ -1162,6 +1375,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     gate_summary["mass_selector_gap_gate"] = mass_selector_gate
 
+    vp_gate = None
+    if args.vp_routing_gate:
+        observed_unit_count = len(
+            {
+                (
+                    row.get("sample_id"),
+                    row.get("dataset_index"),
+                    row.get("layer_id"),
+                    row.get("kv_head_id"),
+                    row.get("fit_seed"),
+                )
+                for row in method_records
+            }
+        )
+        vp_gate = _vp_routing_gate(
+            vp_routing_summary,
+            execution_complete=bool(gate_summary["execution_complete"]),
+            expected_unit_count=(
+                len(articles)
+                * len(selected_layers)
+                * len(selected_heads)
+                * len(args.seeds)
+            ),
+            observed_unit_count=observed_unit_count,
+        )
+        gate_summary["experiment"] = (
+            f"fixed_budget_vp_routing_top{args.candidate_pool_size}"
+        )
+        gate_summary["conclusion"] = f"vp_routing_{vp_gate['status']}"
+    elif config.include_vp_routing:
+        gate_summary["experiment"] = (
+            f"fixed_budget_vp_routing_top{args.candidate_pool_size}"
+        )
+        gate_summary["conclusion"] = "vp_routing_descriptive_no_gate"
+    gate_summary["vp_routing_gate"] = vp_gate
+
     _write_jsonl(output_dir / "candidate_records.jsonl", candidate_records)
     _write_csv(output_dir / "candidate_records.csv", candidate_records)
     _write_jsonl(
@@ -1171,6 +1420,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _write_csv(
         output_dir / "mass_refit_candidate_records.csv",
         mass_refit_candidate_records,
+    )
+    _write_jsonl(
+        output_dir / "vp_candidate_records.jsonl", vp_candidate_records
+    )
+    _write_csv(output_dir / "vp_candidate_records.csv", vp_candidate_records)
+    _write_jsonl(
+        output_dir / "selector_timing_records.jsonl",
+        selector_timing_records,
+    )
+    _write_csv(
+        output_dir / "selector_timing_records.csv",
+        selector_timing_records,
     )
     _write_jsonl(output_dir / "trajectory_records.jsonl", trajectory_records)
     _write_csv(output_dir / "trajectory_records.csv", trajectory_records)
@@ -1186,6 +1447,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         output_dir / "selector_gap_summary.jsonl", selector_gap_summary
     )
     _write_csv(output_dir / "selector_gap_summary.csv", selector_gap_summary)
+    _write_jsonl(
+        output_dir / "vp_routing_summary.jsonl", vp_routing_summary
+    )
+    _write_csv(output_dir / "vp_routing_summary.csv", vp_routing_summary)
     _write_jsonl(output_dir / "sample_metadata.jsonl", sample_metadata)
     _write_jsonl(output_dir / "diagnostics.jsonl", diagnostics)
     _write_jsonl(output_dir / "failures.jsonl", failures)
@@ -1195,12 +1460,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     run_config = {
         "experiment": (
-            "mass_selector_gap_decomposition"
-            if config.include_post_refit_mass_greedy
+            "fixed_budget_vp_routing"
+            if config.include_vp_routing
             else (
-                "mass_omp_vs_output_greedy_early_hybrid"
-                if config.hybrid_cutoffs
-                else "mass_omp_vs_output_greedy"
+                "mass_selector_gap_decomposition"
+                if config.include_post_refit_mass_greedy
+                else (
+                    "mass_omp_vs_output_greedy_early_hybrid"
+                    if config.hybrid_cutoffs
+                    else "mass_omp_vs_output_greedy"
+                )
             )
         ),
         "arguments": vars(args),
@@ -1218,15 +1487,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 config.hybrid_method_id(cutoff)
                 for cutoff in config.hybrid_cutoffs
             ],
+            *(
+                [
+                    config.frozen_vp_method_id,
+                    config.rerouting_vp_method_id,
+                ]
+                if config.include_vp_routing
+                else []
+            ),
             config.output_method_id,
         ],
         "hybrid_cutoffs": list(config.hybrid_cutoffs),
         "include_post_refit_mass_greedy": bool(
             config.include_post_refit_mass_greedy
         ),
+        "include_vp_routing": bool(config.include_vp_routing),
+        "vp_candidate_beta_mode": (
+            "frozen_old_plus_scalar_mass_residual_lstsq_clamp"
+            if config.include_vp_routing
+            else None
+        ),
         "mass_solver": "lstsq_clamp",
         "value_solver": "ordinary_lstsq",
         "strict_elastic": False,
+        "multi_budget_loss": False,
+        "budget_objective": "independent_checkpoint_refit",
         "git": _git_state(),
     }
     (output_dir / "run_config.json").write_text(
@@ -1238,9 +1523,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"[done] method_records={len(method_records)} "
         f"candidate_records={len(candidate_records)} "
         f"mass_refit_candidate_records={len(mass_refit_candidate_records)} "
+        f"vp_candidate_records={len(vp_candidate_records)} "
+        f"selector_timing_records={len(selector_timing_records)} "
         f"trajectory_records={len(trajectory_records)} "
         f"hybrid_summary={len(hybrid_summary)} "
         f"selector_gap_summary={len(selector_gap_summary)} "
+        f"vp_routing_summary={len(vp_routing_summary)} "
         f"failures={len(failures)} "
         f"conclusion={gate_summary['conclusion']}"
     )

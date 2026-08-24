@@ -12,14 +12,20 @@ from compaction.analysis.output_greedy import (
     OutputGreedyProblem,
     TestQueryGroup,
     _continue_mass_omp_order,
+    _candidate_scalar_weights_and_gates,
     _fit_mass_state,
     _fit_support,
+    _frozen_vp_losses,
     _output_greedy_order,
     _post_refit_mass_greedy_order,
     _positive_dictionary,
+    _rerouting_design,
+    _rerouting_vp_losses,
+    _resolve_vp_choice,
     build_hybrid_summary,
     build_mass_selector_gap_summary,
     build_output_greedy_paired_summary,
+    build_vp_routing_summary,
     run_output_greedy_audit,
     support_digest,
     tensor_digest,
@@ -30,6 +36,7 @@ from scripts.run_output_greedy_audit import (
     _early_hybrid_gate,
     _gate_summary,
     _mass_selector_gap_gate,
+    _vp_routing_gate,
     build_parser,
 )
 
@@ -292,6 +299,22 @@ class OutputGreedyCoreTest(unittest.TestCase):
                 for value in row.values()
             )
         )
+        provenance = {"dataset_index": 0, "fit_seed": 0}
+        summary = build_vp_routing_summary(
+            [{**row, **provenance} for row in result.method_records],
+            [{**row, **provenance} for row in result.candidate_records],
+            [{**row, **provenance} for row in result.vp_candidate_records],
+            [
+                {**row, **provenance}
+                for row in result.selector_timing_records
+            ],
+        )
+        self.assertEqual(
+            len(
+                [row for row in summary if row["record_type"] == "vp_pair_unit"]
+            ),
+            len(config.budgets),
+        )
 
     def test_first_key_is_shared_and_orders_are_nested_unique(self):
         result = run_output_greedy_audit(
@@ -438,6 +461,264 @@ class OutputGreedyCoreTest(unittest.TestCase):
                     budgets=(2, 3, 4), candidate_pool_size=3, hybrid_cutoffs=cutoffs
                 )
 
+    def test_vp_scalar_fit_freezes_old_weights_and_builds_valid_gate(self):
+        problem = make_problem(41)
+        dictionary, target_mass = _positive_dictionary(problem.q_fit, problem.full_k)
+        target_output = (dictionary / target_mass.unsqueeze(1)) @ problem.full_v.float()
+        current = _fit_support(
+            dictionary,
+            target_mass,
+            target_output,
+            (0, 1),
+            make_omp(),
+            1e-12,
+        )
+        before = current.weights.clone()
+        candidates = (2, 3)
+        weights, gates, mass_losses = _candidate_scalar_weights_and_gates(
+            dictionary,
+            current,
+            target_mass,
+            candidates,
+            make_omp(),
+            1e-12,
+        )
+        compact = dictionary[:, [0, 1]] @ current.weights.float()
+        residual = target_mass - compact
+        expected = []
+        for candidate in candidates:
+            atom = dictionary[:, candidate]
+            expected.append(
+                max(
+                    float((atom @ residual / atom.square().sum()).item()),
+                    1e-12,
+                )
+            )
+        self.assertTrue(
+            torch.allclose(weights, torch.tensor(expected), atol=1e-6, rtol=1e-6)
+        )
+        self.assertTrue(torch.equal(current.weights, before))
+        self.assertTrue(bool(((gates > 0) & (gates < 1)).all().item()))
+        self.assertTrue(bool(torch.isfinite(mass_losses).all().item()))
+        rerouted = _rerouting_design(current.design, gates[:, 0])
+        self.assertTrue(
+            torch.allclose(
+                rerouted.sum(dim=1),
+                torch.ones(rerouted.shape[0]),
+                atol=1e-6,
+                rtol=1e-6,
+            )
+        )
+
+    def test_frozen_and_rerouting_vp_match_direct_lsq_and_can_disagree(self):
+        x = torch.linspace(0.1, 0.9, 6)
+        design = torch.stack((x, 1.0 - x), dim=1)
+        gates = torch.tensor(
+            [
+                [0.5168301, 0.4931759],
+                [0.2304336, 0.5890073],
+                [0.0519593, 0.4440275],
+                [0.0328916, 0.7493565],
+                [0.6543508, 0.6563658],
+                [0.7319494, 0.0221360],
+            ]
+        )
+        target = torch.tensor(
+            [-2.3250308, -0.2187917, -1.2459109, -0.7322674, -0.5442590, -0.3163002]
+        ).unsqueeze(1)
+        value = torch.linalg.lstsq(design, target).solution
+        residual = design @ value - target
+        current = mock.Mock(
+            design=design,
+            value=value,
+            fit_sse=float(residual.double().square().sum().item()),
+            fit_target_sse=float(target.double().square().sum().item()),
+        )
+        frozen_losses = _frozen_vp_losses(current, target, gates, 1e-12)
+        rerouting_losses, rerouting_designs = _rerouting_vp_losses(
+            current, target, gates, 1e-12
+        )
+        for position in range(2):
+            frozen_design = torch.cat(
+                (design, gates[:, position].unsqueeze(1)), dim=1
+            )
+            frozen_value = torch.linalg.lstsq(frozen_design, target).solution
+            frozen_direct = float(
+                (frozen_design @ frozen_value - target)
+                .double()
+                .square()
+                .sum()
+                .item()
+                / target.double().square().sum().item()
+            )
+            rerouting_value = torch.linalg.lstsq(
+                rerouting_designs[position], target
+            ).solution
+            rerouting_direct = float(
+                (rerouting_designs[position] @ rerouting_value - target)
+                .double()
+                .square()
+                .sum()
+                .item()
+                / target.double().square().sum().item()
+            )
+            self.assertAlmostEqual(frozen_losses[position], frozen_direct, places=5)
+            self.assertAlmostEqual(
+                rerouting_losses[position], rerouting_direct, places=5
+            )
+        self.assertLess(frozen_losses[0], frozen_losses[1])
+        self.assertLess(rerouting_losses[1], rerouting_losses[0])
+
+        one_column = torch.ones(6, 1)
+        one_value = torch.linalg.lstsq(one_column, target).solution
+        one_residual = one_column @ one_value - target
+        one_current = mock.Mock(
+            design=one_column,
+            value=one_value,
+            fit_sse=float(one_residual.double().square().sum().item()),
+            fit_target_sse=float(target.double().square().sum().item()),
+        )
+        one_frozen = _frozen_vp_losses(one_current, target, gates, 1e-12)
+        one_rerouting, _ = _rerouting_vp_losses(
+            one_current, target, gates, 1e-12
+        )
+        self.assertTrue(
+            all(
+                math.isclose(left, right, rel_tol=1e-5, abs_tol=1e-6)
+                for left, right in zip(one_frozen, one_rerouting)
+            )
+        )
+
+        tie_design = torch.ones(2, 1)
+        chosen, _, ranks, _, near_tie, _, _, _ = _resolve_vp_choice(
+            (2, 1),
+            (0.5, 0.5),
+            lambda position: tie_design,
+            torch.tensor([[1.0], [0.0]]),
+            OutputGreedyConfig(budgets=(2,), candidate_pool_size=2),
+        )
+        self.assertTrue(near_tie)
+        self.assertEqual(chosen, 1)
+        self.assertEqual(ranks[1], 1)
+
+    def test_vp_paths_are_independent_fixed_budget_trajectories(self):
+        config = OutputGreedyConfig(
+            budgets=(2, 3, 4),
+            candidate_pool_size=3,
+            include_vp_routing=True,
+        )
+        result = run_output_greedy_audit(
+            make_problem(47), make_omp(), config
+        )
+        baseline = run_output_greedy_audit(
+            make_problem(47),
+            make_omp(),
+            OutputGreedyConfig(budgets=(2, 3, 4), candidate_pool_size=3),
+        )
+        self.assertEqual(len(result.method_records), 4 * 3)
+        self.assertEqual(len(result.candidate_records), 3 * 3)
+        self.assertEqual(len(result.mass_refit_candidate_records), 0)
+        self.assertEqual(len(result.vp_candidate_records), 2 * 3 * 3)
+        self.assertEqual(len(result.trajectory_records), 4 * 4)
+        self.assertEqual(len(result.selector_timing_records), 3)
+        self.assertEqual(
+            result.orders[config.output_method_id],
+            baseline.orders[config.output_method_id],
+        )
+        self.assertEqual(
+            len(result.candidate_records), len(baseline.candidate_records)
+        )
+        self.assertEqual(
+            set(result.orders),
+            {
+                MASS_METHOD_ID,
+                config.frozen_vp_method_id,
+                config.rerouting_vp_method_id,
+                config.output_method_id,
+            },
+        )
+        self.assertTrue(
+            all(
+                "candidate_frozen_vp_loss_fit" in row
+                and "candidate_rerouting_vp_loss_fit" in row
+                for row in result.candidate_records
+            )
+        )
+        timing = {row["method_id"]: row for row in result.selector_timing_records}
+        self.assertEqual(
+            timing[config.frozen_vp_method_id]["candidate_value_lsq_count"], 0
+        )
+        self.assertEqual(
+            timing[config.frozen_vp_method_id][
+                "candidate_support_mass_refit_count"
+            ],
+            0,
+        )
+        self.assertEqual(
+            timing[config.rerouting_vp_method_id]["candidate_value_lsq_count"],
+            3 * 3,
+        )
+        self.assertEqual(
+            timing[config.rerouting_vp_method_id][
+                "candidate_support_mass_refit_count"
+            ],
+            0,
+        )
+        self.assertEqual(
+            timing[config.frozen_vp_method_id][
+                "post_selection_support_refit_count"
+            ],
+            3,
+        )
+        self.assertEqual(
+            timing[config.rerouting_vp_method_id][
+                "post_selection_support_refit_count"
+            ],
+            3,
+        )
+        self.assertTrue(
+            all(
+                row["selected_post_refit_output_loss_fit"] is not None
+                for row in result.vp_candidate_records
+                if row["selected_by_vp"]
+            )
+        )
+        self.assertTrue(
+            all(
+                not isinstance(value, torch.Tensor)
+                for rows in (
+                    result.candidate_records,
+                    result.vp_candidate_records,
+                    result.selector_timing_records,
+                    result.trajectory_records,
+                )
+                for row in rows
+                for value in row.values()
+            )
+        )
+
+    def test_qtest_change_does_not_change_vp_qfit_states(self):
+        config = OutputGreedyConfig(
+            budgets=(2, 3), candidate_pool_size=3, include_vp_routing=True
+        )
+        first = run_output_greedy_audit(make_problem(53, 0.0), make_omp(), config)
+        second = run_output_greedy_audit(make_problem(53, 8.0), make_omp(), config)
+        self.assertEqual(first.orders, second.orders)
+        for method_id in first.orders:
+            for budget in config.budgets:
+                self.assertTrue(
+                    torch.equal(
+                        first.states[(method_id, budget)].beta,
+                        second.states[(method_id, budget)].beta,
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        first.states[(method_id, budget)].value,
+                        second.states[(method_id, budget)].value,
+                    )
+                )
+
 
 class OutputGreedySummaryAndCliTest(unittest.TestCase):
     def test_paired_summary_keeps_exact_seed_head_pairs(self):
@@ -559,6 +840,42 @@ class OutputGreedySummaryAndCliTest(unittest.TestCase):
                     "out",
                     "--early-hybrid-gate",
                     "--mass-selector-gap-gate",
+                ]
+            )
+
+    def test_vp_routing_gate_freezes_smoke_protocol(self):
+        args = build_parser().parse_args(
+            [
+                "--output-dir",
+                "out",
+                "--vp-routing-gate",
+                "--start-article",
+                "9",
+                "--budgets",
+                "2,3",
+                "--post-refit-mass-greedy",
+                "--hybrid-cutoffs",
+                "3",
+            ]
+        )
+        _apply_mechanism_gate(args)
+        self.assertEqual(args.start_article, 0)
+        self.assertEqual(args.n_articles, 1)
+        self.assertEqual(args.layers, "18")
+        self.assertEqual(args.kv_heads, "all")
+        self.assertEqual(args.seeds, (0, 1, 2))
+        self.assertEqual(args.budgets, (4, 8, 16))
+        self.assertEqual(args.hybrid_cutoffs, ())
+        self.assertEqual(args.candidate_pool_size, 32)
+        self.assertTrue(args.vp_routing)
+        self.assertFalse(args.post_refit_mass_greedy)
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(
+                [
+                    "--output-dir",
+                    "out",
+                    "--mass-selector-gap-gate",
+                    "--vp-routing-gate",
                 ]
             )
 
@@ -715,6 +1032,176 @@ class OutputGreedySummaryAndCliTest(unittest.TestCase):
         self.assertEqual(
             trend_budget["mechanism_classification"], "not_primary_budget"
         )
+
+    def test_vp_routing_summary_and_gate_classification(self):
+        methods = []
+        candidates = []
+        timings = []
+        for seed in range(3):
+            for head in range(2):
+                common = {
+                    "sample_id": "toy",
+                    "dataset_index": 0,
+                    "layer_id": 18,
+                    "kv_head_id": head,
+                    "fit_seed": seed,
+                    "budget_tokens": 16,
+                    "l_output_fit": 1.0,
+                    "l_output_test": 1.0,
+                    "support_indices": "0,1,2,3",
+                }
+                methods.extend(
+                    [
+                        {**common, "method_id": "mass_omp"},
+                        {
+                            **common,
+                            "method_id": "frozen_vp_greedy_top32",
+                            "l_output_fit": 0.94,
+                            "l_output_test": 0.94,
+                            "support_indices": "0,1,4,5",
+                        },
+                        {
+                            **common,
+                            "method_id": "rerouting_vp_greedy_top32",
+                            "l_output_fit": 0.92,
+                            "l_output_test": 0.92,
+                            "support_indices": "0,1,5,6",
+                        },
+                        {
+                            **common,
+                            "method_id": "output_greedy_top32",
+                            "l_output_fit": 0.90,
+                            "l_output_test": 0.90,
+                            "support_indices": "0,1,6,7",
+                        },
+                    ]
+                )
+                candidates.append(
+                    {
+                        "sample_id": "toy",
+                        "dataset_index": 0,
+                        "layer_id": 18,
+                        "kv_head_id": head,
+                        "fit_seed": seed,
+                        "step": 2,
+                        "candidate_frozen_vp_loss_fit": 0.5,
+                        "candidate_rerouting_vp_loss_fit": 0.4,
+                        "frozen_vp_output_spearman": 0.8,
+                        "rerouting_vp_output_spearman": 0.9,
+                        "frozen_vp_output_top1_agreement": True,
+                        "rerouting_vp_output_top1_agreement": True,
+                        "frozen_vp_output_top4_recall": True,
+                        "rerouting_vp_output_top4_recall": True,
+                        "frozen_vp_normalized_regret": 0.1,
+                        "rerouting_vp_normalized_regret": 0.05,
+                    }
+                )
+                timing_common = {
+                    "sample_id": "toy",
+                    "dataset_index": 0,
+                    "layer_id": 18,
+                    "kv_head_id": head,
+                    "fit_seed": seed,
+                }
+                timings.extend(
+                    [
+                        {
+                            **timing_common,
+                            "method_id": "output_greedy_top32",
+                            "selector_seconds": 10.0,
+                        },
+                        {
+                            **timing_common,
+                            "method_id": "frozen_vp_greedy_top32",
+                            "selector_seconds": 2.0,
+                        },
+                        {
+                            **timing_common,
+                            "method_id": "rerouting_vp_greedy_top32",
+                            "selector_seconds": 8.0,
+                        },
+                    ]
+                )
+        summary = build_vp_routing_summary(methods, candidates, [], timings)
+        budget = next(
+            row
+            for row in summary
+            if row["record_type"] == "vp_budget_seed_summary"
+        )
+        self.assertAlmostEqual(
+            budget["median_seed_frozen_vp_recovery_test"], 0.6
+        )
+        self.assertAlmostEqual(
+            budget["median_seed_rerouting_vp_recovery_test"], 0.8
+        )
+        gate = _vp_routing_gate(
+            summary,
+            execution_complete=True,
+            expected_unit_count=6,
+            observed_unit_count=6,
+        )
+        self.assertTrue(gate["classified"])
+        self.assertEqual(gate["status"], "frozen_vp_partial")
+        self.assertAlmostEqual(gate["median_frozen_vp_speedup_vs_output"], 5.0)
+
+        rerouting_required_methods = [
+            {
+                **row,
+                "l_output_fit": 0.98,
+                "l_output_test": 0.98,
+            }
+            if row["method_id"].startswith("frozen_vp_greedy_top")
+            else (
+                {
+                    **row,
+                    "l_output_fit": 0.94,
+                    "l_output_test": 0.94,
+                }
+                if row["method_id"].startswith("rerouting_vp_greedy_top")
+                else dict(row)
+            )
+            for row in methods
+        ]
+        rerouting_summary = build_vp_routing_summary(
+            rerouting_required_methods, candidates, [], timings
+        )
+        rerouting_gate = _vp_routing_gate(
+            rerouting_summary,
+            execution_complete=True,
+            expected_unit_count=6,
+            observed_unit_count=6,
+        )
+        self.assertEqual(rerouting_gate["status"], "softmax_rerouting_required")
+
+        path_methods = [
+            {**row, "l_output_fit": 0.99, "l_output_test": 0.99}
+            if row["method_id"].startswith(
+                ("frozen_vp_greedy_top", "rerouting_vp_greedy_top")
+            )
+            else dict(row)
+            for row in methods
+        ]
+        path_gate = _vp_routing_gate(
+            build_vp_routing_summary(path_methods, candidates, [], timings),
+            execution_complete=True,
+            expected_unit_count=6,
+            observed_unit_count=6,
+        )
+        self.assertEqual(path_gate["status"], "path_divergence_detected")
+
+        no_gap_methods = [
+            {**row, "l_output_fit": 0.995, "l_output_test": 0.995}
+            if row["method_id"].startswith("output_greedy_top")
+            else dict(row)
+            for row in methods
+        ]
+        no_gap_gate = _vp_routing_gate(
+            build_vp_routing_summary(no_gap_methods, candidates, [], timings),
+            execution_complete=True,
+            expected_unit_count=6,
+            observed_unit_count=6,
+        )
+        self.assertEqual(no_gap_gate["status"], "inconclusive_no_full_og_gap")
 
     def test_hybrid_summary_retention_and_post_switch_filter(self):
         base = {

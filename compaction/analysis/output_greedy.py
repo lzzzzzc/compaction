@@ -10,12 +10,18 @@ candidate pool, but select the candidate with the lowest mass objective after
 jointly refitting all support weights.  Optional Hybrid trajectories share an
 Output-Greedy prefix, then resume Mass-OMP from that prefix by recomputing the
 mass residual.  No trajectory splices in a suffix selected on another support.
+
+Optional fixed-budget VP trajectories freeze old beta while scoring each
+candidate, fit only one new scalar mass weight, and select by either frozen
+routing variable projection or exact softmax-rerouted Value projection.  The
+chosen support is fully refitted once before the next greedy step.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+import time
 from dataclasses import dataclass, field
 from statistics import median
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -37,7 +43,10 @@ ProgressCallback = Callable[[str], None]
 MASS_METHOD_ID = "mass_omp"
 MASS_METHOD_NAME = "Mass-OMP"
 POST_REFIT_MASS_METHOD_NAME = "Post-Refit Mass-Greedy"
+FROZEN_VP_METHOD_NAME = "Frozen VP-Greedy"
+REROUTING_VP_METHOD_NAME = "Rerouting VP-Greedy"
 HYBRID_FULL_GAIN_MIN_RELATIVE = 0.01
+VP_FULL_GAIN_MIN_RELATIVE = 0.01
 
 
 @dataclass(frozen=True)
@@ -47,6 +56,7 @@ class OutputGreedyConfig:
     budgets: Tuple[int, ...] = (4, 8, 16, 32)
     candidate_pool_size: int = 32
     include_post_refit_mass_greedy: bool = False
+    include_vp_routing: bool = False
     hybrid_cutoffs: Tuple[int, ...] = ()
     near_tie_relative_tolerance: float = 1e-6
     epsilon: float = 1e-12
@@ -96,6 +106,22 @@ class OutputGreedyConfig:
             f"(Top-{self.candidate_pool_size})"
         )
 
+    @property
+    def frozen_vp_method_id(self) -> str:
+        return f"frozen_vp_greedy_top{self.candidate_pool_size}"
+
+    @property
+    def frozen_vp_method_name(self) -> str:
+        return f"{FROZEN_VP_METHOD_NAME} (Top-{self.candidate_pool_size})"
+
+    @property
+    def rerouting_vp_method_id(self) -> str:
+        return f"rerouting_vp_greedy_top{self.candidate_pool_size}"
+
+    @property
+    def rerouting_vp_method_name(self) -> str:
+        return f"{REROUTING_VP_METHOD_NAME} (Top-{self.candidate_pool_size})"
+
     def hybrid_method_id(self, cutoff: int) -> str:
         return (
             f"og_through_{int(cutoff)}_omp_tail_top"
@@ -143,6 +169,8 @@ class OutputGreedyResult:
     method_records: List[Dict]
     candidate_records: List[Dict]
     mass_refit_candidate_records: List[Dict]
+    vp_candidate_records: List[Dict]
+    selector_timing_records: List[Dict]
     trajectory_records: List[Dict]
     support_overlap: List[Dict]
     diagnostics: Dict
@@ -391,6 +419,580 @@ def _stable_mass_candidates(
     if any(not math.isfinite(float(masked[index].item())) for index in result):
         raise RuntimeError("candidate screen included an invalid mass score")
     return result
+
+
+def _synchronize_for_timing(tensor: torch.Tensor) -> None:
+    if tensor.device.type == "cuda":
+        torch.cuda.synchronize(tensor.device)
+
+
+def _candidate_scalar_weights_and_gates(
+    dictionary: torch.Tensor,
+    current: _SupportFit,
+    target_mass: torch.Tensor,
+    candidates: Sequence[int],
+    omp: OMPCompaction,
+    epsilon: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fit only each candidate's new scalar weight while freezing old beta."""
+
+    if not candidates:
+        raise ValueError("VP candidate scoring requires at least one candidate")
+    index = torch.tensor(
+        tuple(int(value) for value in candidates),
+        dtype=torch.long,
+        device=dictionary.device,
+    )
+    atoms = dictionary.index_select(1, index).float()
+    support_index = torch.tensor(
+        current.indices, dtype=torch.long, device=dictionary.device
+    )
+    compact_mass = (
+        dictionary.index_select(1, support_index) @ current.weights.float()
+    )
+    residual = target_mass.float() - compact_mass
+    denominators = atoms.square().sum(dim=0)
+    if not bool((denominators > 0).all().item()):
+        raise FloatingPointError("VP candidate atom has zero norm")
+    weights = (atoms * residual.unsqueeze(1)).sum(dim=0) / denominators
+    lower = 1e-12 if omp.nnls_lower_bound is None else float(omp.nnls_lower_bound)
+    weights = weights.clamp(min=lower)
+    if omp.nnls_upper_bound is not None:
+        weights = weights.clamp(max=float(omp.nnls_upper_bound))
+    contributions = atoms * weights.unsqueeze(0)
+    gates = contributions / (compact_mass.unsqueeze(1) + contributions)
+    candidate_mass = compact_mass.unsqueeze(1) + contributions
+    target_sse = max(float(target_mass.double().square().sum().item()), epsilon)
+    mass_relative_sse = (
+        (candidate_mass.double() - target_mass.double().unsqueeze(1))
+        .square()
+        .sum(dim=0)
+        / target_sse
+    ).float()
+    if not bool(torch.isfinite(weights).all().item()) or not bool(
+        (weights > 0).all().item()
+    ):
+        raise FloatingPointError("VP scalar mass fit returned invalid weights")
+    if not bool(torch.isfinite(gates).all().item()) or not bool(
+        ((gates >= 0) & (gates <= 1)).all().item()
+    ):
+        raise FloatingPointError("VP candidate gates must lie in [0, 1]")
+    return weights, gates, mass_relative_sse
+
+
+def _frozen_vp_losses(
+    current: _SupportFit,
+    target_output: torch.Tensor,
+    gates: torch.Tensor,
+    epsilon: float,
+) -> List[float]:
+    """Batched exact rank-one variable-projection losses for frozen routing."""
+
+    design = current.design.float()
+    target = target_output.float()
+    residual = target - design @ current.value.float()
+    coefficients = torch.linalg.lstsq(design, gates.float()).solution
+    residualized = gates.float() - design @ coefficients
+    cross = residualized.T @ residual
+    numerator = cross.double().square().sum(dim=1)
+    denominator = residualized.double().square().sum(dim=0)
+    improvement = torch.where(
+        denominator > epsilon,
+        numerator / denominator.clamp_min(epsilon),
+        torch.zeros_like(denominator),
+    )
+    losses = (
+        torch.clamp(
+            torch.tensor(
+                current.fit_sse,
+                dtype=torch.float64,
+                device=improvement.device,
+            )
+            - improvement,
+            min=0.0,
+        )
+        / max(current.fit_target_sse, epsilon)
+    )
+    if not bool(torch.isfinite(losses).all().item()):
+        raise FloatingPointError("Frozen-VP loss returned NaN or Inf")
+    return [float(value) for value in losses.tolist()]
+
+
+def _rerouting_design(
+    current_design: torch.Tensor,
+    gate: torch.Tensor,
+) -> torch.Tensor:
+    gate_column = gate.float().unsqueeze(1)
+    return torch.cat(
+        ((1.0 - gate_column) * current_design.float(), gate_column), dim=1
+    )
+
+
+def _rerouting_vp_losses(
+    current: _SupportFit,
+    target_output: torch.Tensor,
+    gates: torch.Tensor,
+    epsilon: float,
+) -> Tuple[List[float], List[torch.Tensor]]:
+    """Project Values exactly after applying candidate softmax dilution."""
+
+    losses: List[float] = []
+    designs: List[torch.Tensor] = []
+    for position in range(gates.shape[1]):
+        design = _rerouting_design(current.design, gates[:, position])
+        value = solve_value_lsq(design, target_output, ridge=0.0)
+        _, _, relative = _relative_sse(design @ value, target_output, epsilon)
+        losses.append(relative)
+        designs.append(design)
+    return losses, designs
+
+
+def _resolve_vp_choice(
+    candidates: Sequence[int],
+    losses: Sequence[float],
+    design_for_position: Callable[[int], torch.Tensor],
+    target_output: torch.Tensor,
+    config: OutputGreedyConfig,
+) -> Tuple[int, List[int], Dict[int, int], Dict[int, float], bool, bool, float, float]:
+    """Stable loss ranking with the same FP64 near-tie guard as Output-Greedy."""
+
+    order = sorted(
+        range(len(candidates)),
+        key=lambda position: (float(losses[position]), int(candidates[position])),
+    )
+    best_position = order[0]
+    second_position = order[1] if len(order) > 1 else order[0]
+    best_loss = float(losses[best_position])
+    second_loss = float(losses[second_position])
+    absolute_margin = max(0.0, second_loss - best_loss)
+    relative_margin = absolute_margin / max(abs(best_loss), config.epsilon)
+    near_tie = len(order) > 1 and (
+        relative_margin < config.near_tie_relative_tolerance
+    )
+    fp64_losses: Dict[int, float] = {}
+    chosen_position = best_position
+    if near_tie:
+        for position in (best_position, second_position):
+            fp64_losses[position] = _fp64_value_loss(
+                design_for_position(position), target_output, config.epsilon
+            )
+        fp64_best = fp64_losses[best_position]
+        fp64_second = fp64_losses[second_position]
+        fp64_relative_gap = abs(fp64_second - fp64_best) / max(
+            min(abs(fp64_best), abs(fp64_second)), config.epsilon
+        )
+        if fp64_relative_gap <= config.near_tie_relative_tolerance:
+            chosen_position = min(
+                (best_position, second_position),
+                key=lambda position: int(candidates[position]),
+            )
+        else:
+            chosen_position = min(
+                (best_position, second_position),
+                key=lambda position: (
+                    fp64_losses[position],
+                    int(candidates[position]),
+                ),
+            )
+    rank_by_position = {
+        position: rank for rank, position in enumerate(order, start=1)
+    }
+    return (
+        chosen_position,
+        order,
+        rank_by_position,
+        fp64_losses,
+        near_tie,
+        chosen_position != best_position,
+        absolute_margin,
+        relative_margin,
+    )
+
+
+def _vp_greedy_order(
+    dictionary: torch.Tensor,
+    target_mass: torch.Tensor,
+    target_output: torch.Tensor,
+    first_key: int,
+    maximum_budget: int,
+    omp: OMPCompaction,
+    config: OutputGreedyConfig,
+    variant: str,
+    progress: Optional[ProgressCallback],
+) -> Tuple[Tuple[int, ...], List[Dict], Dict[str, int]]:
+    """Build an independent Frozen- or Rerouting-VP trajectory."""
+
+    if variant not in {"frozen", "rerouting"}:
+        raise ValueError("VP variant must be 'frozen' or 'rerouting'")
+    method_id = (
+        config.frozen_vp_method_id
+        if variant == "frozen"
+        else config.rerouting_vp_method_id
+    )
+    support = [int(first_key)]
+    current = _fit_support(
+        dictionary, target_mass, target_output, support, omp, config.epsilon
+    )
+    records: List[Dict] = []
+    candidate_value_lsq_count = 0
+    batched_projection_count = 0
+    fp64_near_tie_value_lsq_count = 0
+    while len(support) < maximum_budget:
+        step = len(support) + 1
+        support_before = tuple(support)
+        support_index = torch.tensor(
+            support_before, dtype=torch.long, device=dictionary.device
+        )
+        current_mass = (
+            dictionary.index_select(1, support_index) @ current.weights.float()
+        )
+        mass_residual = target_mass.float() - current_mass
+        mass_scores_all = dictionary.T @ mass_residual
+        candidates = _stable_mass_candidates(
+            mass_scores_all,
+            support_before,
+            config.candidate_pool_size,
+        )
+        if not candidates:
+            raise RuntimeError(f"{variant} VP ran out of candidate Keys")
+        scalar_weights, gates, scalar_mass_losses = (
+            _candidate_scalar_weights_and_gates(
+                dictionary,
+                current,
+                target_mass,
+                candidates,
+                omp,
+                config.epsilon,
+            )
+        )
+        if variant == "frozen":
+            losses = _frozen_vp_losses(
+                current, target_output, gates, config.epsilon
+            )
+            batched_projection_count += 1
+
+            def design_for_position(position: int) -> torch.Tensor:
+                return torch.cat(
+                    (current.design.float(), gates[:, position].float().unsqueeze(1)),
+                    dim=1,
+                )
+
+        else:
+            losses, rerouting_designs = _rerouting_vp_losses(
+                current, target_output, gates, config.epsilon
+            )
+            candidate_value_lsq_count += len(candidates)
+
+            def design_for_position(position: int) -> torch.Tensor:
+                return rerouting_designs[position]
+
+        (
+            chosen_position,
+            _,
+            loss_rank_by_position,
+            fp64_losses,
+            near_tie,
+            fp64_flipped,
+            absolute_margin,
+            relative_margin,
+        ) = _resolve_vp_choice(
+            candidates,
+            losses,
+            design_for_position,
+            target_output,
+            config,
+        )
+        fp64_near_tie_value_lsq_count += len(fp64_losses)
+        mass_scores = [float(mass_scores_all[index].item()) for index in candidates]
+        mass_order = sorted(
+            range(len(candidates)),
+            key=lambda position: (-mass_scores[position], candidates[position]),
+        )
+        mass_rank_by_position = {
+            position: rank for rank, position in enumerate(mass_order, start=1)
+        }
+        chosen = int(candidates[chosen_position])
+        support.append(chosen)
+        selected_fit = _fit_support(
+            dictionary,
+            target_mass,
+            target_output,
+            support,
+            omp,
+            config.epsilon,
+        )
+        spearman = _spearman(mass_scores, [-float(loss) for loss in losses])
+        mass_top1_position = mass_order[0]
+        top1_agreement = chosen_position == mass_top1_position
+        mass_residual_sse = float(mass_residual.double().square().sum().item())
+        scalar_weight_values = [
+            float(value) for value in scalar_weights.detach().cpu().tolist()
+        ]
+        scalar_beta_values = [
+            float(value)
+            for value in torch.log(scalar_weights).detach().cpu().tolist()
+        ]
+        scalar_mass_loss_values = [
+            float(value) for value in scalar_mass_losses.detach().cpu().tolist()
+        ]
+        gate_mean_values = [
+            float(value) for value in gates.double().mean(dim=0).cpu().tolist()
+        ]
+        gate_max_values = [
+            float(value)
+            for value in gates.double().max(dim=0).values.cpu().tolist()
+        ]
+        gate_min_values = [
+            float(value)
+            for value in gates.double().min(dim=0).values.cpu().tolist()
+        ]
+        for position, candidate in enumerate(candidates):
+            records.append(
+                {
+                    "trajectory_method_id": method_id,
+                    "candidate_audit_state": f"{variant}_vp_path",
+                    "vp_variant": variant,
+                    "step": int(step),
+                    "support_size_before": len(support_before),
+                    "support_hash_before": support_digest(support_before),
+                    "candidate_token_index": int(candidate),
+                    "candidate_pool_size": len(candidates),
+                    "candidate_pool_requested": config.candidate_pool_size,
+                    "candidate_mass_score": mass_scores[position],
+                    "candidate_mass_rank": mass_rank_by_position[position],
+                    "mass_residual_sse_before": mass_residual_sse,
+                    "mass_residual_l2_before": math.sqrt(mass_residual_sse),
+                    "candidate_scalar_mass_weight": scalar_weight_values[position],
+                    "candidate_scalar_beta": scalar_beta_values[position],
+                    "candidate_scalar_post_add_mass_relative_sse": (
+                        scalar_mass_loss_values[position]
+                    ),
+                    "candidate_gate_mean": gate_mean_values[position],
+                    "candidate_gate_min": gate_min_values[position],
+                    "candidate_gate_max": gate_max_values[position],
+                    "candidate_vp_loss_fit": float(losses[position]),
+                    "candidate_vp_rank": loss_rank_by_position[position],
+                    "candidate_fp64_top2_loss": fp64_losses.get(position),
+                    "selected_by_vp": position == chosen_position,
+                    "vp_best_token_index": chosen,
+                    "mass_vp_spearman": spearman,
+                    "mass_top1_vp_rank": loss_rank_by_position[mass_top1_position],
+                    "mass_vp_top1_agreement": bool(top1_agreement),
+                    "vp_selection_margin": absolute_margin,
+                    "relative_vp_selection_margin": relative_margin,
+                    "near_tie": bool(near_tie),
+                    "fp64_top2_flipped": bool(fp64_flipped),
+                    "current_output_loss_fit": current.fit_relative_sse,
+                    "selected_predicted_output_loss_fit": (
+                        float(losses[chosen_position])
+                        if position == chosen_position
+                        else None
+                    ),
+                    "selected_post_refit_output_loss_fit": (
+                        selected_fit.fit_relative_sse
+                        if position == chosen_position
+                        else None
+                    ),
+                    "selected_post_refit_mass_relative_sse": (
+                        selected_fit.mass_objective_relative_sse_fit
+                        if position == chosen_position
+                        else None
+                    ),
+                    "old_beta_frozen_during_candidate_scoring": True,
+                    "full_beta_refit_during_candidate_scoring": False,
+                    "softmax_rerouting_during_candidate_scoring": (
+                        variant == "rerouting"
+                    ),
+                    "value_solver_during_candidate_scoring": (
+                        "batched_variable_projection"
+                        if variant == "frozen"
+                        else "ordinary_lstsq_per_candidate"
+                    ),
+                    "post_selection_support_refit": True,
+                    "selection_split": "q_fit",
+                }
+            )
+        current = selected_fit
+        if progress is not None:
+            progress(
+                f"{variant.title()}-VP selected step={step}/{maximum_budget} "
+                f"token={chosen} spearman={spearman:.4f} "
+                f"mass_top1_agreement={top1_agreement}"
+            )
+    counters = {
+        "decision_count": maximum_budget - 1,
+        "candidate_evaluation_count": len(records),
+        "candidate_scalar_mass_fit_count": len(records),
+        "candidate_support_mass_refit_count": 0,
+        "candidate_value_lsq_count": candidate_value_lsq_count,
+        "fp64_near_tie_value_lsq_count": fp64_near_tie_value_lsq_count,
+        "batched_vp_projection_count": batched_projection_count,
+        "post_selection_support_refit_count": maximum_budget - 1,
+    }
+    return tuple(support), records, counters
+
+
+def _audit_vp_on_output_path(
+    dictionary: torch.Tensor,
+    target_mass: torch.Tensor,
+    target_output: torch.Tensor,
+    output_order: Sequence[int],
+    candidate_records: Sequence[Mapping],
+    omp: OMPCompaction,
+    config: OutputGreedyConfig,
+) -> List[Dict]:
+    """Score both VP variants on the already frozen Output-Greedy states."""
+
+    augmented = [dict(row) for row in candidate_records]
+    rows_by_step = _group_rows(augmented, ("step",))
+    for step in range(2, len(output_order) + 1):
+        rows = rows_by_step.get((step,), [])
+        if not rows:
+            raise AssertionError(f"missing Output-Greedy candidates at step {step}")
+        support = tuple(int(index) for index in output_order[: step - 1])
+        if any(row["support_hash_before"] != support_digest(support) for row in rows):
+            raise AssertionError("VP audit support does not match Output-Greedy path")
+        candidates = [int(row["candidate_token_index"]) for row in rows]
+        current = _fit_support(
+            dictionary,
+            target_mass,
+            target_output,
+            support,
+            omp,
+            config.epsilon,
+        )
+        support_index = torch.tensor(
+            support, dtype=torch.long, device=dictionary.device
+        )
+        current_mass = (
+            dictionary.index_select(1, support_index) @ current.weights.float()
+        )
+        expected_candidates = _stable_mass_candidates(
+            dictionary.T @ (target_mass.float() - current_mass),
+            support,
+            config.candidate_pool_size,
+        )
+        if candidates != expected_candidates:
+            raise AssertionError(
+                "VP audit candidate pool does not match Output-Greedy screen"
+            )
+        scalar_weights, gates, scalar_mass_losses = (
+            _candidate_scalar_weights_and_gates(
+                dictionary,
+                current,
+                target_mass,
+                candidates,
+                omp,
+                config.epsilon,
+            )
+        )
+        frozen_losses = _frozen_vp_losses(
+            current, target_output, gates, config.epsilon
+        )
+        rerouting_losses, rerouting_designs = _rerouting_vp_losses(
+            current, target_output, gates, config.epsilon
+        )
+
+        def frozen_design(position: int) -> torch.Tensor:
+            return torch.cat(
+                (current.design.float(), gates[:, position].float().unsqueeze(1)),
+                dim=1,
+            )
+
+        def rerouting_design(position: int) -> torch.Tensor:
+            return rerouting_designs[position]
+
+        frozen_choice = _resolve_vp_choice(
+            candidates,
+            frozen_losses,
+            frozen_design,
+            target_output,
+            config,
+        )
+        rerouting_choice = _resolve_vp_choice(
+            candidates,
+            rerouting_losses,
+            rerouting_design,
+            target_output,
+            config,
+        )
+        frozen_position, _, frozen_ranks, _, _, _, _, _ = frozen_choice
+        rerouting_position, _, rerouting_ranks, _, _, _, _, _ = rerouting_choice
+        output_losses = [float(row["candidate_output_loss_fit"]) for row in rows]
+        selected_output_positions = [
+            position
+            for position, row in enumerate(rows)
+            if bool(row["selected_by_output"])
+        ]
+        if len(selected_output_positions) != 1:
+            raise AssertionError("VP audit requires one Output-Greedy selection")
+        output_position = selected_output_positions[0]
+        exact_best_loss = min(output_losses)
+        exact_improvement = current.fit_relative_sse - exact_best_loss
+
+        def normalized_regret(proxy_position: int) -> Optional[float]:
+            if exact_improvement <= config.epsilon:
+                return None
+            return max(0.0, output_losses[proxy_position] - exact_best_loss) / max(
+                exact_improvement, config.epsilon
+            )
+
+        frozen_spearman = _spearman(
+            [-loss for loss in frozen_losses], [-loss for loss in output_losses]
+        )
+        rerouting_spearman = _spearman(
+            [-loss for loss in rerouting_losses], [-loss for loss in output_losses]
+        )
+        frozen_top1 = frozen_position == output_position
+        rerouting_top1 = rerouting_position == output_position
+        frozen_top4 = frozen_ranks[output_position] <= min(4, len(candidates))
+        rerouting_top4 = rerouting_ranks[output_position] <= min(4, len(candidates))
+        frozen_regret = normalized_regret(frozen_position)
+        rerouting_regret = normalized_regret(rerouting_position)
+        gate_means = gates.double().mean(dim=0)
+        gate_maxima = gates.double().max(dim=0).values
+        gate_minima = gates.double().min(dim=0).values
+        for position, row in enumerate(rows):
+            row.update(
+                {
+                    "candidate_scalar_mass_weight": float(
+                        scalar_weights[position].item()
+                    ),
+                    "candidate_scalar_beta": float(
+                        torch.log(scalar_weights[position]).item()
+                    ),
+                    "candidate_scalar_post_add_mass_relative_sse": float(
+                        scalar_mass_losses[position].item()
+                    ),
+                    "candidate_gate_mean": float(gate_means[position].item()),
+                    "candidate_gate_min": float(gate_minima[position].item()),
+                    "candidate_gate_max": float(gate_maxima[position].item()),
+                    "candidate_frozen_vp_loss_fit": frozen_losses[position],
+                    "candidate_frozen_vp_rank": frozen_ranks[position],
+                    "selected_by_frozen_vp_on_output_path": (
+                        position == frozen_position
+                    ),
+                    "candidate_rerouting_vp_loss_fit": rerouting_losses[position],
+                    "candidate_rerouting_vp_rank": rerouting_ranks[position],
+                    "selected_by_rerouting_vp_on_output_path": (
+                        position == rerouting_position
+                    ),
+                    "frozen_vp_output_spearman": frozen_spearman,
+                    "rerouting_vp_output_spearman": rerouting_spearman,
+                    "frozen_vp_output_top1_agreement": bool(frozen_top1),
+                    "rerouting_vp_output_top1_agreement": bool(rerouting_top1),
+                    "frozen_vp_output_top4_recall": bool(frozen_top4),
+                    "rerouting_vp_output_top4_recall": bool(rerouting_top4),
+                    "frozen_vp_normalized_regret": frozen_regret,
+                    "rerouting_vp_normalized_regret": rerouting_regret,
+                    "vp_exact_output_improvement_denominator_valid": (
+                        exact_improvement > config.epsilon
+                    ),
+                    "vp_audit_old_beta_frozen": True,
+                    "vp_audit_selection_split": "q_fit",
+                }
+            )
+    return augmented
 
 
 def _continue_mass_omp_order(
@@ -762,6 +1364,73 @@ def _post_refit_mass_trajectory_records(
     return records
 
 
+def _vp_trajectory_records(
+    method_id: str,
+    first_key: int,
+    order: Sequence[int],
+    candidate_records: Sequence[Mapping],
+    target_mass: torch.Tensor,
+    maximum_budget: int,
+    variant: str,
+) -> List[Dict]:
+    """Collapse one independent VP path into one scalar row per selected Key."""
+
+    records = [_first_trajectory_record(method_id, first_key, target_mass, None)]
+    records[0]["selection_rule"] = f"shared_first_mass_omp_for_{variant}_vp"
+    for step in range(2, maximum_budget + 1):
+        selected = [
+            row
+            for row in candidate_records
+            if row.get("trajectory_method_id") == method_id
+            and int(row["step"]) == step
+            and bool(row["selected_by_vp"])
+        ]
+        if len(selected) != 1:
+            raise AssertionError(
+                f"expected one {variant} VP selection at step {step}, "
+                f"got {len(selected)}"
+            )
+        row = selected[0]
+        records.append(
+            {
+                "trajectory_method_id": method_id,
+                "step": int(step),
+                "support_size_before": int(row["support_size_before"]),
+                "support_hash_before": row["support_hash_before"],
+                "selected_token_index": int(row["candidate_token_index"]),
+                "support_hash_after": support_digest(order[:step]),
+                "candidate_mass_score": row["candidate_mass_score"],
+                "candidate_scalar_mass_weight": row[
+                    "candidate_scalar_mass_weight"
+                ],
+                "candidate_scalar_beta": row["candidate_scalar_beta"],
+                "candidate_gate_mean": row["candidate_gate_mean"],
+                "candidate_gate_max": row["candidate_gate_max"],
+                "candidate_vp_loss_fit": row["candidate_vp_loss_fit"],
+                "candidate_vp_rank": row["candidate_vp_rank"],
+                "selected_post_refit_output_loss_fit": row[
+                    "selected_post_refit_output_loss_fit"
+                ],
+                "mass_vp_spearman": row["mass_vp_spearman"],
+                "mass_vp_top1_agreement": row["mass_vp_top1_agreement"],
+                "mass_residual_sse_before": row["mass_residual_sse_before"],
+                "mass_residual_l2_before": row["mass_residual_l2_before"],
+                "selection_rule": f"{variant}_vp_greedy",
+                "recomputed_from_current_support": True,
+                "old_beta_frozen_during_candidate_scoring": True,
+                "post_selection_support_refit": True,
+                "softmax_rerouting_during_candidate_scoring": (
+                    variant == "rerouting"
+                ),
+                "output_aware": True,
+                "hybrid_cutoff": None,
+                "is_post_switch_step": False,
+                "selection_split": "q_fit",
+            }
+        )
+    return records
+
+
 def _output_greedy_order(
     dictionary: torch.Tensor,
     target_mass: torch.Tensor,
@@ -1042,6 +1711,7 @@ def _method_record(
     hybrid_cutoff: Optional[int] = None,
     is_full_output_greedy: bool = False,
     is_post_refit_mass_greedy: bool = False,
+    selector_kind: str = "unknown",
 ) -> Dict:
     test = _test_metrics(problem, fit, epsilon)
     l_test = test["l_output_test"]
@@ -1077,9 +1747,18 @@ def _method_record(
         "strict_elastic": False,
         "budget_specific_beta": True,
         "budget_specific_value": True,
+        "multi_budget_loss": False,
+        "budget_objective": "independent_checkpoint_refit",
         "hybrid_cutoff": hybrid_cutoff,
         "is_full_output_greedy": bool(is_full_output_greedy),
         "is_post_refit_mass_greedy": bool(is_post_refit_mass_greedy),
+        "selector_kind": selector_kind,
+        "is_vp_routing": selector_kind in {"frozen_vp", "rerouting_vp"},
+        "vp_variant": (
+            selector_kind
+            if selector_kind in {"frozen_vp", "rerouting_vp"}
+            else None
+        ),
         "is_hybrid": hybrid_cutoff is not None,
         "post_switch_evaluation": (
             hybrid_cutoff is not None and int(budget) > int(hybrid_cutoff)
@@ -1138,7 +1817,7 @@ def run_output_greedy_audit(
     config: OutputGreedyConfig,
     progress: Optional[ProgressCallback] = None,
 ) -> OutputGreedyResult:
-    """Run both Q-fit Key trajectories, freeze them, then evaluate Q-test."""
+    """Build all enabled Q-fit Key trajectories, freeze them, then read Q-test."""
 
     maximum_budget = config.budgets[-1]
     if maximum_budget > problem.full_k.shape[0]:
@@ -1215,6 +1894,10 @@ def run_output_greedy_audit(
 
     if progress is not None:
         progress("selecting mass-screened Output-Greedy order")
+    output_selector_start = None
+    if config.include_vp_routing:
+        _synchronize_for_timing(dictionary)
+        output_selector_start = time.perf_counter()
     output_order, candidate_records = _output_greedy_order(
         dictionary,
         target_mass,
@@ -1225,8 +1908,86 @@ def run_output_greedy_audit(
         config=config,
         progress=progress,
     )
+    output_selector_seconds = None
+    if output_selector_start is not None:
+        _synchronize_for_timing(dictionary)
+        output_selector_seconds = time.perf_counter() - output_selector_start
     if len(set(output_order)) != maximum_budget:
         raise RuntimeError("Output-Greedy returned duplicate Keys")
+
+    vp_orders: Dict[str, Tuple[int, ...]] = {}
+    vp_candidate_records: List[Dict] = []
+    selector_timing_records: List[Dict] = []
+    vp_output_path_audit_seconds = None
+    if config.include_vp_routing:
+        _synchronize_for_timing(dictionary)
+        audit_start = time.perf_counter()
+        candidate_records = _audit_vp_on_output_path(
+            dictionary,
+            target_mass,
+            target_output,
+            output_order,
+            candidate_records,
+            omp,
+            config,
+        )
+        _synchronize_for_timing(dictionary)
+        vp_output_path_audit_seconds = time.perf_counter() - audit_start
+        if output_selector_seconds is None:
+            raise AssertionError("Output-Greedy selector timing was not captured")
+        selector_timing_records.append(
+            {
+                "method_id": config.output_method_id,
+                "selector_seconds": output_selector_seconds,
+                "decision_count": maximum_budget - 1,
+                "candidate_evaluation_count": len(candidate_records),
+                "candidate_scalar_mass_fit_count": 0,
+                "candidate_support_mass_refit_count": len(candidate_records),
+                "candidate_value_lsq_count": len(candidate_records),
+                "fp64_near_tie_value_lsq_count": sum(
+                    row.get("candidate_fp64_top2_loss") is not None
+                    for row in candidate_records
+                ),
+                "batched_vp_projection_count": 0,
+                "post_selection_support_refit_count": 0,
+                "cuda_synchronized": dictionary.device.type == "cuda",
+            }
+        )
+        for variant in ("frozen", "rerouting"):
+            if progress is not None:
+                progress(f"selecting independent {variant.title()}-VP order")
+            _synchronize_for_timing(dictionary)
+            selector_start = time.perf_counter()
+            vp_order, vp_records, counters = _vp_greedy_order(
+                dictionary,
+                target_mass,
+                target_output,
+                first_key=mass_order[0],
+                maximum_budget=maximum_budget,
+                omp=omp,
+                config=config,
+                variant=variant,
+                progress=progress,
+            )
+            _synchronize_for_timing(dictionary)
+            selector_seconds = time.perf_counter() - selector_start
+            method_id = (
+                config.frozen_vp_method_id
+                if variant == "frozen"
+                else config.rerouting_vp_method_id
+            )
+            if len(vp_order) != maximum_budget or len(set(vp_order)) != maximum_budget:
+                raise RuntimeError(f"{variant.title()}-VP returned an invalid order")
+            vp_orders[method_id] = vp_order
+            vp_candidate_records.extend(vp_records)
+            selector_timing_records.append(
+                {
+                    "method_id": method_id,
+                    "selector_seconds": selector_seconds,
+                    **counters,
+                    "cuda_synchronized": dictionary.device.type == "cuda",
+                }
+            )
 
     hybrid_orders: Dict[str, Tuple[int, ...]] = {}
     hybrid_tail_records: Dict[str, List[Dict]] = {}
@@ -1249,7 +2010,15 @@ def run_output_greedy_audit(
     states: Dict[Tuple[str, int], _SupportFit] = {}
     method_records: List[Dict] = []
     method_specs = [
-        (MASS_METHOD_ID, MASS_METHOD_NAME, mass_order, None, False, False)
+        (
+            MASS_METHOD_ID,
+            MASS_METHOD_NAME,
+            mass_order,
+            None,
+            False,
+            False,
+            "mass_omp",
+        )
     ]
     if post_refit_mass_order is not None:
         method_specs.append(
@@ -1260,6 +2029,7 @@ def run_output_greedy_audit(
                 None,
                 False,
                 True,
+                "post_refit_mass",
             )
         )
     method_specs.extend(
@@ -1270,9 +2040,34 @@ def run_output_greedy_audit(
             cutoff,
             False,
             False,
+            "hybrid",
         )
         for cutoff in config.hybrid_cutoffs
     )
+    if config.include_vp_routing:
+        method_specs.extend(
+            (
+                method_id,
+                method_name,
+                vp_orders[method_id],
+                None,
+                False,
+                False,
+                selector_kind,
+            )
+            for method_id, method_name, selector_kind in (
+                (
+                    config.frozen_vp_method_id,
+                    config.frozen_vp_method_name,
+                    "frozen_vp",
+                ),
+                (
+                    config.rerouting_vp_method_id,
+                    config.rerouting_vp_method_name,
+                    "rerouting_vp",
+                ),
+            )
+        )
     method_specs.append(
         (
             config.output_method_id,
@@ -1281,6 +2076,7 @@ def run_output_greedy_audit(
             None,
             True,
             False,
+            "output_greedy",
         )
     )
     for (
@@ -1290,6 +2086,7 @@ def run_output_greedy_audit(
         hybrid_cutoff,
         is_full_output_greedy,
         is_post_refit_mass_greedy,
+        selector_kind,
     ) in method_specs:
         if order is None:
             raise AssertionError("enabled method is missing its selection order")
@@ -1316,6 +2113,7 @@ def run_output_greedy_audit(
                     hybrid_cutoff=hybrid_cutoff,
                     is_full_output_greedy=is_full_output_greedy,
                     is_post_refit_mass_greedy=is_post_refit_mass_greedy,
+                    selector_kind=selector_kind,
                 )
             )
 
@@ -1352,6 +2150,29 @@ def run_output_greedy_audit(
             selection_rule="output_greedy",
         ),
     ]
+    if config.include_vp_routing:
+        trajectory_records.extend(
+            _vp_trajectory_records(
+                config.frozen_vp_method_id,
+                mass_order[0],
+                vp_orders[config.frozen_vp_method_id],
+                vp_candidate_records,
+                target_mass,
+                maximum_budget,
+                variant="frozen",
+            )
+        )
+        trajectory_records.extend(
+            _vp_trajectory_records(
+                config.rerouting_vp_method_id,
+                mass_order[0],
+                vp_orders[config.rerouting_vp_method_id],
+                vp_candidate_records,
+                target_mass,
+                maximum_budget,
+                variant="rerouting",
+            )
+        )
     for cutoff in config.hybrid_cutoffs:
         method_id = config.hybrid_method_id(cutoff)
         hybrid_order = hybrid_orders[method_id]
@@ -1390,6 +2211,12 @@ def run_output_greedy_audit(
     mass_refit_candidate_records = [
         {**common, **row} for row in mass_refit_candidate_records
     ]
+    vp_candidate_records = [
+        {**common, **row} for row in vp_candidate_records
+    ]
+    selector_timing_records = [
+        {**common, **row} for row in selector_timing_records
+    ]
     trajectory_records = [{**common, **row} for row in trajectory_records]
     diagnostics = {
         **common,
@@ -1400,6 +2227,25 @@ def run_output_greedy_audit(
             if config.include_post_refit_mass_greedy
             else None
         ),
+        "include_vp_routing": bool(config.include_vp_routing),
+        "frozen_vp_method_id": (
+            config.frozen_vp_method_id if config.include_vp_routing else None
+        ),
+        "rerouting_vp_method_id": (
+            config.rerouting_vp_method_id if config.include_vp_routing else None
+        ),
+        "vp_candidate_beta_mode": (
+            "frozen_old_plus_scalar_mass_residual_lstsq_clamp"
+            if config.include_vp_routing
+            else None
+        ),
+        "frozen_vp_candidate_design_row_stochastic": (
+            False if config.include_vp_routing else None
+        ),
+        "rerouting_vp_candidate_design_row_stochastic": (
+            True if config.include_vp_routing else None
+        ),
+        "vp_output_path_audit_seconds": vp_output_path_audit_seconds,
         "candidate_pool_size": config.candidate_pool_size,
         "mass_selection_precision": "fp32_dictionary",
         "hybrid_cutoffs": list(config.hybrid_cutoffs),
@@ -1411,6 +2257,8 @@ def run_output_greedy_audit(
         "mass_refit_candidate_evaluation_count": len(
             mass_refit_candidate_records
         ),
+        "vp_candidate_evaluation_count": len(vp_candidate_records),
+        "selector_timing_record_count": len(selector_timing_records),
         "trajectory_record_count": len(trajectory_records),
         "shared_first_key": int(mass_order[0]),
         "mass_order_unique": len(set(mass_order)) == maximum_budget,
@@ -1420,6 +2268,15 @@ def run_output_greedy_audit(
             if post_refit_mass_order is None
             else len(set(post_refit_mass_order)) == maximum_budget
         ),
+        "vp_orders_unique": (
+            None
+            if not config.include_vp_routing
+            else all(
+                len(order) == maximum_budget
+                and len(set(order)) == maximum_budget
+                for order in vp_orders.values()
+            )
+        ),
         "mass_continuation_matches_canonical": True,
         "hybrid_orders_unique": all(
             len(set(order)) == maximum_budget
@@ -1427,12 +2284,16 @@ def run_output_greedy_audit(
         ),
         "qtest_read_only_after_qfit_freeze": True,
         "strict_elastic": False,
+        "multi_budget_loss": False,
+        "budget_objective": "independent_checkpoint_refit",
         "scalar_records_only": True,
     }
     return OutputGreedyResult(
         method_records=method_records,
         candidate_records=candidate_records,
         mass_refit_candidate_records=mass_refit_candidate_records,
+        vp_candidate_records=vp_candidate_records,
+        selector_timing_records=selector_timing_records,
         trajectory_records=trajectory_records,
         support_overlap=overlap,
         diagnostics=diagnostics,
@@ -1444,6 +2305,7 @@ def run_output_greedy_audit(
                 else {}
             ),
             **hybrid_orders,
+            **vp_orders,
             config.output_method_id: output_order,
         },
         states=states,
@@ -1869,6 +2731,485 @@ def build_mass_selector_gap_summary(
     return [*pair_rows, *seed_rows, *budget_rows]
 
 
+def build_vp_routing_summary(
+    method_records: Sequence[Mapping],
+    candidate_records: Sequence[Mapping],
+    vp_candidate_records: Sequence[Mapping],
+    selector_timing_records: Sequence[Mapping],
+    full_gain_min_relative: float = VP_FULL_GAIN_MIN_RELATIVE,
+    epsilon: float = 1e-12,
+) -> List[Dict]:
+    """Summarize fixed-budget VP gains, local fidelity, and selector cost."""
+
+    if full_gain_min_relative <= 0 or epsilon <= 0:
+        raise ValueError("VP summary tolerances must be positive")
+    unit_fields = (
+        "sample_id",
+        "dataset_index",
+        "layer_id",
+        "kv_head_id",
+        "fit_seed",
+    )
+    paired_fields = (*unit_fields, "budget_tokens")
+    pair_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(method_records, paired_fields).items(),
+        key=lambda item: str(item[0]),
+    ):
+        by_method = {str(row["method_id"]): row for row in rows}
+        output_ids = [
+            method_id
+            for method_id in by_method
+            if method_id.startswith("output_greedy_top")
+        ]
+        frozen_ids = [
+            method_id
+            for method_id in by_method
+            if method_id.startswith("frozen_vp_greedy_top")
+        ]
+        rerouting_ids = [
+            method_id
+            for method_id in by_method
+            if method_id.startswith("rerouting_vp_greedy_top")
+        ]
+        if (
+            MASS_METHOD_ID not in by_method
+            or len(output_ids) != 1
+            or len(frozen_ids) != 1
+            or len(rerouting_ids) != 1
+        ):
+            continue
+        mass = by_method[MASS_METHOD_ID]
+        output = by_method[output_ids[0]]
+        frozen = by_method[frozen_ids[0]]
+        rerouting = by_method[rerouting_ids[0]]
+        pair_rows.append(
+            {
+                "record_type": "vp_pair_unit",
+                **{field: value for field, value in zip(paired_fields, key)},
+                "mass_method_id": MASS_METHOD_ID,
+                "output_method_id": output_ids[0],
+                "frozen_vp_method_id": frozen_ids[0],
+                "rerouting_vp_method_id": rerouting_ids[0],
+                "mass_l_output_fit": mass.get("l_output_fit"),
+                "mass_l_output_test": mass.get("l_output_test"),
+                "full_output_l_output_fit": output.get("l_output_fit"),
+                "full_output_l_output_test": output.get("l_output_test"),
+                "frozen_vp_l_output_fit": frozen.get("l_output_fit"),
+                "frozen_vp_l_output_test": frozen.get("l_output_test"),
+                "rerouting_vp_l_output_fit": rerouting.get("l_output_fit"),
+                "rerouting_vp_l_output_test": rerouting.get("l_output_test"),
+                "full_output_gain_fit_relative": _relative_gain(
+                    mass.get("l_output_fit"), output.get("l_output_fit"), epsilon
+                ),
+                "frozen_vp_gain_fit_relative": _relative_gain(
+                    mass.get("l_output_fit"), frozen.get("l_output_fit"), epsilon
+                ),
+                "rerouting_vp_gain_fit_relative": _relative_gain(
+                    mass.get("l_output_fit"),
+                    rerouting.get("l_output_fit"),
+                    epsilon,
+                ),
+                "full_output_gain_test_relative": _relative_gain(
+                    mass.get("l_output_test"), output.get("l_output_test"), epsilon
+                ),
+                "frozen_vp_gain_test_relative": _relative_gain(
+                    mass.get("l_output_test"), frozen.get("l_output_test"), epsilon
+                ),
+                "rerouting_vp_gain_test_relative": _relative_gain(
+                    mass.get("l_output_test"),
+                    rerouting.get("l_output_test"),
+                    epsilon,
+                ),
+                "mass_frozen_prefix_overlap": _prefix_overlap(mass, frozen),
+                "mass_rerouting_prefix_overlap": _prefix_overlap(mass, rerouting),
+                "output_frozen_prefix_overlap": _prefix_overlap(output, frozen),
+                "output_rerouting_prefix_overlap": _prefix_overlap(
+                    output, rerouting
+                ),
+                "paired": True,
+            }
+        )
+
+    seed_fields = (
+        "sample_id",
+        "dataset_index",
+        "layer_id",
+        "fit_seed",
+        "budget_tokens",
+    )
+    seed_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(pair_rows, seed_fields).items(), key=lambda item: str(item[0])
+    ):
+        full_fit = _median(row["full_output_gain_fit_relative"] for row in rows)
+        frozen_fit = _median(row["frozen_vp_gain_fit_relative"] for row in rows)
+        rerouting_fit = _median(
+            row["rerouting_vp_gain_fit_relative"] for row in rows
+        )
+        full_test = _median(row["full_output_gain_test_relative"] for row in rows)
+        frozen_test = _median(row["frozen_vp_gain_test_relative"] for row in rows)
+        rerouting_test = _median(
+            row["rerouting_vp_gain_test_relative"] for row in rows
+        )
+        valid = full_test is not None and full_test > full_gain_min_relative
+        seed_rows.append(
+            {
+                "record_type": "vp_seed_head_median",
+                **{field: value for field, value in zip(seed_fields, key)},
+                "paired_head_count": len(rows),
+                "head_median_full_output_gain_fit_relative": full_fit,
+                "head_median_frozen_vp_gain_fit_relative": frozen_fit,
+                "head_median_rerouting_vp_gain_fit_relative": rerouting_fit,
+                "head_median_full_output_gain_test_relative": full_test,
+                "head_median_frozen_vp_gain_test_relative": frozen_test,
+                "head_median_rerouting_vp_gain_test_relative": rerouting_test,
+                "recovery_denominator_valid": valid,
+                "frozen_vp_recovery_test": (
+                    None
+                    if not valid or frozen_test is None
+                    else frozen_test / full_test
+                ),
+                "rerouting_vp_recovery_test": (
+                    None
+                    if not valid or rerouting_test is None
+                    else rerouting_test / full_test
+                ),
+                "frozen_vp_gain_positive": (
+                    frozen_test is not None and frozen_test > 0.0
+                ),
+                "rerouting_vp_gain_positive": (
+                    rerouting_test is not None and rerouting_test > 0.0
+                ),
+                "head_median_output_frozen_prefix_overlap": _median(
+                    row["output_frozen_prefix_overlap"] for row in rows
+                ),
+                "head_median_output_rerouting_prefix_overlap": _median(
+                    row["output_rerouting_prefix_overlap"] for row in rows
+                ),
+            }
+        )
+
+    budget_fields = ("sample_id", "dataset_index", "layer_id", "budget_tokens")
+    budget_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(seed_rows, budget_fields).items(), key=lambda item: str(item[0])
+    ):
+        frozen_recoveries = [row["frozen_vp_recovery_test"] for row in rows]
+        rerouting_recoveries = [
+            row["rerouting_vp_recovery_test"] for row in rows
+        ]
+        budget_rows.append(
+            {
+                "record_type": "vp_budget_seed_summary",
+                **{field: value for field, value in zip(budget_fields, key)},
+                "seed_count": len(rows),
+                "valid_recovery_seed_count": sum(
+                    bool(row["recovery_denominator_valid"]) for row in rows
+                ),
+                "positive_frozen_vp_gain_seed_count": sum(
+                    bool(row["frozen_vp_gain_positive"]) for row in rows
+                ),
+                "positive_rerouting_vp_gain_seed_count": sum(
+                    bool(row["rerouting_vp_gain_positive"]) for row in rows
+                ),
+                "median_seed_head_median_full_output_gain_fit_relative": _median(
+                    row["head_median_full_output_gain_fit_relative"] for row in rows
+                ),
+                "median_seed_head_median_frozen_vp_gain_fit_relative": _median(
+                    row["head_median_frozen_vp_gain_fit_relative"] for row in rows
+                ),
+                "median_seed_head_median_rerouting_vp_gain_fit_relative": _median(
+                    row["head_median_rerouting_vp_gain_fit_relative"]
+                    for row in rows
+                ),
+                "median_seed_head_median_full_output_gain_test_relative": _median(
+                    row["head_median_full_output_gain_test_relative"] for row in rows
+                ),
+                "median_seed_head_median_frozen_vp_gain_test_relative": _median(
+                    row["head_median_frozen_vp_gain_test_relative"] for row in rows
+                ),
+                "median_seed_head_median_rerouting_vp_gain_test_relative": _median(
+                    row["head_median_rerouting_vp_gain_test_relative"]
+                    for row in rows
+                ),
+                "median_seed_frozen_vp_recovery_test": _median(
+                    frozen_recoveries
+                ),
+                "median_seed_rerouting_vp_recovery_test": _median(
+                    rerouting_recoveries
+                ),
+                "median_seed_head_median_output_frozen_prefix_overlap": _median(
+                    row["head_median_output_frozen_prefix_overlap"] for row in rows
+                ),
+                "median_seed_head_median_output_rerouting_prefix_overlap": _median(
+                    row["head_median_output_rerouting_prefix_overlap"]
+                    for row in rows
+                ),
+            }
+        )
+
+    step_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(candidate_records, (*unit_fields, "step")).items(),
+        key=lambda item: str(item[0]),
+    ):
+        row = rows[0]
+        if row.get("candidate_frozen_vp_loss_fit") is None:
+            continue
+        step_rows.append(
+            {
+                **{field: value for field, value in zip((*unit_fields, "step"), key)},
+                "frozen_vp_output_spearman": row.get(
+                    "frozen_vp_output_spearman"
+                ),
+                "rerouting_vp_output_spearman": row.get(
+                    "rerouting_vp_output_spearman"
+                ),
+                "frozen_vp_output_top1_agreement": float(
+                    bool(row.get("frozen_vp_output_top1_agreement"))
+                ),
+                "rerouting_vp_output_top1_agreement": float(
+                    bool(row.get("rerouting_vp_output_top1_agreement"))
+                ),
+                "frozen_vp_output_top4_recall": float(
+                    bool(row.get("frozen_vp_output_top4_recall"))
+                ),
+                "rerouting_vp_output_top4_recall": float(
+                    bool(row.get("rerouting_vp_output_top4_recall"))
+                ),
+                "frozen_vp_normalized_regret": row.get(
+                    "frozen_vp_normalized_regret"
+                ),
+                "rerouting_vp_normalized_regret": row.get(
+                    "rerouting_vp_normalized_regret"
+                ),
+            }
+        )
+
+    candidate_band_rows: List[Dict] = []
+    for unit_key, rows in sorted(
+        _group_rows(step_rows, unit_fields).items(), key=lambda item: str(item[0])
+    ):
+        bands = {
+            "early_2_4": [row for row in rows if 2 <= int(row["step"]) <= 4],
+            "middle_5_8": [row for row in rows if 5 <= int(row["step"]) <= 8],
+            "late_9_16": [row for row in rows if 9 <= int(row["step"]) <= 16],
+            "all_2_16": [row for row in rows if 2 <= int(row["step"]) <= 16],
+        }
+        for band, selected_rows in bands.items():
+            if not selected_rows:
+                continue
+            candidate_band_rows.append(
+                {
+                    "record_type": "vp_candidate_band_unit",
+                    **{
+                        field: value for field, value in zip(unit_fields, unit_key)
+                    },
+                    "step_band": band,
+                    "step_count": len(selected_rows),
+                    "median_frozen_vp_output_spearman": _median(
+                        row["frozen_vp_output_spearman"] for row in selected_rows
+                    ),
+                    "median_rerouting_vp_output_spearman": _median(
+                        row["rerouting_vp_output_spearman"]
+                        for row in selected_rows
+                    ),
+                    "frozen_vp_output_top1_agreement_rate": sum(
+                        row["frozen_vp_output_top1_agreement"]
+                        for row in selected_rows
+                    )
+                    / len(selected_rows),
+                    "rerouting_vp_output_top1_agreement_rate": sum(
+                        row["rerouting_vp_output_top1_agreement"]
+                        for row in selected_rows
+                    )
+                    / len(selected_rows),
+                    "frozen_vp_output_top4_recall_rate": sum(
+                        row["frozen_vp_output_top4_recall"]
+                        for row in selected_rows
+                    )
+                    / len(selected_rows),
+                    "rerouting_vp_output_top4_recall_rate": sum(
+                        row["rerouting_vp_output_top4_recall"]
+                        for row in selected_rows
+                    )
+                    / len(selected_rows),
+                    "median_frozen_vp_normalized_regret": _median(
+                        row["frozen_vp_normalized_regret"]
+                        for row in selected_rows
+                    ),
+                    "median_rerouting_vp_normalized_regret": _median(
+                        row["rerouting_vp_normalized_regret"]
+                        for row in selected_rows
+                    ),
+                }
+            )
+
+    band_seed_fields = (
+        "sample_id",
+        "dataset_index",
+        "layer_id",
+        "fit_seed",
+        "step_band",
+    )
+    candidate_band_seed_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(candidate_band_rows, band_seed_fields).items(),
+        key=lambda item: str(item[0]),
+    ):
+        candidate_band_seed_rows.append(
+            {
+                "record_type": "vp_candidate_band_seed_head_median",
+                **{field: value for field, value in zip(band_seed_fields, key)},
+                "head_count": len(rows),
+                "head_median_frozen_vp_output_spearman": _median(
+                    row["median_frozen_vp_output_spearman"] for row in rows
+                ),
+                "head_median_rerouting_vp_output_spearman": _median(
+                    row["median_rerouting_vp_output_spearman"] for row in rows
+                ),
+                "head_median_frozen_vp_output_top4_recall": _median(
+                    row["frozen_vp_output_top4_recall_rate"] for row in rows
+                ),
+                "head_median_rerouting_vp_output_top4_recall": _median(
+                    row["rerouting_vp_output_top4_recall_rate"] for row in rows
+                ),
+                "head_median_frozen_vp_normalized_regret": _median(
+                    row["median_frozen_vp_normalized_regret"] for row in rows
+                ),
+                "head_median_rerouting_vp_normalized_regret": _median(
+                    row["median_rerouting_vp_normalized_regret"] for row in rows
+                ),
+            }
+        )
+
+    band_cell_fields = ("sample_id", "dataset_index", "layer_id", "step_band")
+    candidate_band_cell_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(candidate_band_seed_rows, band_cell_fields).items(),
+        key=lambda item: str(item[0]),
+    ):
+        candidate_band_cell_rows.append(
+            {
+                "record_type": "vp_candidate_band_seed_summary",
+                **{field: value for field, value in zip(band_cell_fields, key)},
+                "seed_count": len(rows),
+                "median_seed_head_median_frozen_vp_output_spearman": _median(
+                    row["head_median_frozen_vp_output_spearman"] for row in rows
+                ),
+                "median_seed_head_median_rerouting_vp_output_spearman": _median(
+                    row["head_median_rerouting_vp_output_spearman"]
+                    for row in rows
+                ),
+                "median_seed_head_median_frozen_vp_output_top4_recall": _median(
+                    row["head_median_frozen_vp_output_top4_recall"] for row in rows
+                ),
+                "median_seed_head_median_rerouting_vp_output_top4_recall": _median(
+                    row["head_median_rerouting_vp_output_top4_recall"]
+                    for row in rows
+                ),
+                "median_seed_head_median_frozen_vp_normalized_regret": _median(
+                    row["head_median_frozen_vp_normalized_regret"] for row in rows
+                ),
+                "median_seed_head_median_rerouting_vp_normalized_regret": _median(
+                    row["head_median_rerouting_vp_normalized_regret"]
+                    for row in rows
+                ),
+            }
+        )
+
+    timing_unit_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(selector_timing_records, unit_fields).items(),
+        key=lambda item: str(item[0]),
+    ):
+        by_method = {str(row["method_id"]): row for row in rows}
+        output_ids = [value for value in by_method if value.startswith("output_greedy_top")]
+        frozen_ids = [value for value in by_method if value.startswith("frozen_vp_greedy_top")]
+        rerouting_ids = [value for value in by_method if value.startswith("rerouting_vp_greedy_top")]
+        if len(output_ids) != 1 or len(frozen_ids) != 1 or len(rerouting_ids) != 1:
+            continue
+        output_seconds = float(by_method[output_ids[0]]["selector_seconds"])
+        frozen_seconds = float(by_method[frozen_ids[0]]["selector_seconds"])
+        rerouting_seconds = float(by_method[rerouting_ids[0]]["selector_seconds"])
+        timing_unit_rows.append(
+            {
+                "record_type": "vp_timing_unit",
+                **{field: value for field, value in zip(unit_fields, key)},
+                "output_selector_seconds": output_seconds,
+                "frozen_vp_selector_seconds": frozen_seconds,
+                "rerouting_vp_selector_seconds": rerouting_seconds,
+                "frozen_vp_speedup_vs_output": output_seconds
+                / max(frozen_seconds, epsilon),
+                "rerouting_vp_speedup_vs_output": output_seconds
+                / max(rerouting_seconds, epsilon),
+            }
+        )
+
+    timing_seed_fields = ("sample_id", "dataset_index", "layer_id", "fit_seed")
+    timing_seed_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(timing_unit_rows, timing_seed_fields).items(),
+        key=lambda item: str(item[0]),
+    ):
+        timing_seed_rows.append(
+            {
+                "record_type": "vp_timing_seed_head_median",
+                **{field: value for field, value in zip(timing_seed_fields, key)},
+                "head_count": len(rows),
+                "head_median_frozen_vp_speedup_vs_output": _median(
+                    row["frozen_vp_speedup_vs_output"] for row in rows
+                ),
+                "head_median_rerouting_vp_speedup_vs_output": _median(
+                    row["rerouting_vp_speedup_vs_output"] for row in rows
+                ),
+            }
+        )
+
+    timing_cell_fields = ("sample_id", "dataset_index", "layer_id")
+    timing_cell_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(timing_seed_rows, timing_cell_fields).items(),
+        key=lambda item: str(item[0]),
+    ):
+        timing_cell_rows.append(
+            {
+                "record_type": "vp_timing_seed_summary",
+                **{field: value for field, value in zip(timing_cell_fields, key)},
+                "seed_count": len(rows),
+                "median_seed_head_median_frozen_vp_speedup_vs_output": _median(
+                    row["head_median_frozen_vp_speedup_vs_output"] for row in rows
+                ),
+                "median_seed_head_median_rerouting_vp_speedup_vs_output": _median(
+                    row["head_median_rerouting_vp_speedup_vs_output"]
+                    for row in rows
+                ),
+            }
+        )
+
+    # The raw independent-path rows are intentionally consumed only for
+    # provenance/count validation here.  Local exact regret is available only
+    # on the common Output-Greedy path, where exact candidate losses already
+    # exist without adding more full beta refits.
+    if vp_candidate_records and not all(
+        row.get("candidate_audit_state") in {"frozen_vp_path", "rerouting_vp_path"}
+        for row in vp_candidate_records
+    ):
+        raise ValueError("unexpected VP candidate audit state")
+    return [
+        *pair_rows,
+        *seed_rows,
+        *budget_rows,
+        *candidate_band_rows,
+        *candidate_band_seed_rows,
+        *candidate_band_cell_rows,
+        *timing_unit_rows,
+        *timing_seed_rows,
+        *timing_cell_rows,
+    ]
+
+
 def build_hybrid_summary(
     method_records: Sequence[Mapping],
     full_gain_min_relative: float = HYBRID_FULL_GAIN_MIN_RELATIVE,
@@ -2098,10 +3439,13 @@ def build_hybrid_summary(
 
 
 __all__ = [
+    "FROZEN_VP_METHOD_NAME",
     "HYBRID_FULL_GAIN_MIN_RELATIVE",
     "MASS_METHOD_ID",
     "MASS_METHOD_NAME",
     "POST_REFIT_MASS_METHOD_NAME",
+    "REROUTING_VP_METHOD_NAME",
+    "VP_FULL_GAIN_MIN_RELATIVE",
     "OutputGreedyConfig",
     "OutputGreedyProblem",
     "OutputGreedyResult",
@@ -2109,6 +3453,7 @@ __all__ = [
     "build_hybrid_summary",
     "build_mass_selector_gap_summary",
     "build_output_greedy_paired_summary",
+    "build_vp_routing_summary",
     "run_output_greedy_audit",
     "support_digest",
     "tensor_digest",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Run the Mass-OMP versus mass-screened Output-Greedy audit."""
+"""Run Mass-OMP, Post-Refit-Mass, and Output-Greedy selector audits."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from compaction.analysis.output_greedy import (
     OutputGreedyProblem,
     TestQueryGroup,
     build_hybrid_summary,
+    build_mass_selector_gap_summary,
     build_output_greedy_paired_summary,
     run_output_greedy_audit,
     tensor_digest,
@@ -56,6 +57,8 @@ DEFAULT_SEEDS = (0, 1, 2)
 OUTPUT_FILES = {
     "candidate_records.csv",
     "candidate_records.jsonl",
+    "mass_refit_candidate_records.csv",
+    "mass_refit_candidate_records.jsonl",
     "trajectory_records.csv",
     "trajectory_records.jsonl",
     "support_overlap.csv",
@@ -66,6 +69,8 @@ OUTPUT_FILES = {
     "paired_summary.jsonl",
     "hybrid_summary.csv",
     "hybrid_summary.jsonl",
+    "selector_gap_summary.csv",
+    "selector_gap_summary.jsonl",
     "sample_metadata.jsonl",
     "diagnostics.jsonl",
     "gate_summary.json",
@@ -77,8 +82,9 @@ OUTPUT_FILES = {
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Compare canonical mass-residual OMP against a mass-screened "
-            "Output-Greedy Key order with shared mass beta and LS Value fits."
+            "Compare canonical mass-residual OMP with optional mass-screened "
+            "Post-Refit-Mass and Output-Greedy Key orders under shared mass "
+            "beta and LS Value fitting semantics."
         )
     )
     parser.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
@@ -94,6 +100,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--queries-per-kv-head", type=int, default=2048)
     parser.add_argument("--budgets", type=_comma_ints, default=DEFAULT_BUDGETS)
     parser.add_argument("--candidate-pool-size", type=int, default=32)
+    parser.add_argument(
+        "--post-refit-mass-greedy",
+        action="store_true",
+        help=(
+            "Add an independent Top-k trajectory that selects the candidate "
+            "with minimum post-refit unnormalized mass relative SSE."
+        ),
+    )
     parser.add_argument(
         "--hybrid-cutoffs",
         type=_comma_ints,
@@ -136,12 +150,25 @@ def build_parser() -> argparse.ArgumentParser:
             "configuration with cutoffs 2,4,8."
         ),
     )
+    gate_group.add_argument(
+        "--mass-selector-gap-gate",
+        action="store_true",
+        help=(
+            "Freeze the one-article/layer-18/all-heads, three-Q-fit-seed, "
+            "budgets 4,8,16, Top-32 Mass-OMP versus Post-Refit-Mass versus "
+            "Output-Greedy selector-gap smoke configuration."
+        ),
+    )
     parser.add_argument("--verbose-queries", action="store_true")
     return parser
 
 
 def _apply_mechanism_gate(args: argparse.Namespace) -> None:
-    if not args.mechanism_gate and not args.early_hybrid_gate:
+    if (
+        not args.mechanism_gate
+        and not args.early_hybrid_gate
+        and not args.mass_selector_gap_gate
+    ):
         return
     args.start_article = 0
     args.n_articles = 1
@@ -155,9 +182,13 @@ def _apply_mechanism_gate(args: argparse.Namespace) -> None:
     args.candidate_pool_size = 32
     args.near_tie_relative_tolerance = 1e-6
     args.nnls_iters = 0
+    args.post_refit_mass_greedy = bool(args.mass_selector_gap_gate)
     if args.early_hybrid_gate:
         args.budgets = (4, 8, 16)
         args.hybrid_cutoffs = (2, 4, 8)
+    elif args.mass_selector_gap_gate:
+        args.budgets = (4, 8, 16)
+        args.hybrid_cutoffs = ()
     else:
         args.budgets = DEFAULT_BUDGETS
         args.hybrid_cutoffs = ()
@@ -589,6 +620,126 @@ def _early_hybrid_gate(
     }
 
 
+def _mass_selector_gap_gate(
+    selector_gap_summary: Sequence[Mapping],
+    execution_complete: bool,
+    expected_unit_count: int,
+    observed_unit_count: int,
+) -> Dict:
+    """Classify the B16 Output-Greedy gap using the preregistered smoke."""
+
+    budget_rows = [
+        row
+        for row in selector_gap_summary
+        if row.get("record_type") == "selector_gap_budget_seed_summary"
+    ]
+    by_budget = {
+        int(row["budget_tokens"]): row
+        for row in budget_rows
+    }
+    primary = by_budget.get(16)
+    base = {
+        "enabled": True,
+        "mode": "smoke",
+        "primary_budget": 16,
+        "full_gain_min_relative": HYBRID_FULL_GAIN_MIN_RELATIVE,
+        "proxy_dominated_min_recovery": 0.70,
+        "objective_dominated_max_recovery": 0.30,
+        "required_valid_proxy_recovery_seed_count": 2,
+        "expected_unit_count": int(expected_unit_count),
+        "observed_unit_count": int(observed_unit_count),
+        "budget_summaries": {
+            str(budget): {
+                "median_full_output_gain_test_relative": row.get(
+                    "median_seed_head_median_full_output_gain_test_relative"
+                ),
+                "median_post_refit_mass_gain_test_relative": row.get(
+                    "median_seed_head_median_post_refit_mass_gain_test_relative"
+                ),
+                "median_proxy_recovery_test": row.get(
+                    "median_seed_proxy_recovery_test"
+                ),
+                "positive_post_refit_mass_gain_seed_count": row.get(
+                    "positive_post_refit_mass_gain_seed_count"
+                ),
+                "mechanism_classification": row.get(
+                    "mechanism_classification"
+                ),
+            }
+            for budget, row in sorted(by_budget.items())
+        },
+    }
+    if (
+        not execution_complete
+        or observed_unit_count != expected_unit_count
+        or primary is None
+    ):
+        return {
+            **base,
+            "classified": False,
+            "status": "execution_incomplete",
+            "recommendation": "repair_runner_or_rerun_same_protocol",
+        }
+
+    valid_seed_count = int(primary["valid_proxy_recovery_seed_count"])
+    classification = str(primary["mechanism_classification"])
+    primary_fields = {
+        "valid_proxy_recovery_seed_count": valid_seed_count,
+        "positive_post_refit_mass_gain_seed_count": int(
+            primary["positive_post_refit_mass_gain_seed_count"]
+        ),
+        "median_primary_full_output_gain_test_relative": primary.get(
+            "median_seed_head_median_full_output_gain_test_relative"
+        ),
+        "median_primary_post_refit_mass_gain_test_relative": primary.get(
+            "median_seed_head_median_post_refit_mass_gain_test_relative"
+        ),
+        "median_primary_proxy_recovery_test": primary.get(
+            "median_seed_proxy_recovery_test"
+        ),
+        "median_primary_mass_objective_gain_fit_relative": primary.get(
+            "median_seed_head_median_mass_objective_gain_fit_relative"
+        ),
+        "median_primary_correlation_top1_agreement_rate": primary.get(
+            "median_seed_head_median_prm_correlation_top1_agreement_rate"
+        ),
+        "median_primary_local_mass_improvement_relative": primary.get(
+            "median_seed_head_median_prm_local_mass_improvement_relative"
+        ),
+    }
+    if valid_seed_count < 2:
+        return {
+            **base,
+            **primary_fields,
+            "classified": False,
+            "status": "inconclusive_no_full_og_gap",
+            "recommendation": "do_not_attribute_the_selector_gap",
+        }
+
+    recommendations = {
+        "correlation_proxy_dominated": (
+            "develop_or_approximate_post_refit_mass_selector"
+        ),
+        "mass_output_objective_dominated": (
+            "stop_mass_selector_optimization_and_seek_output_aware_proxy"
+        ),
+        "mixed_proxy_and_objective_gap": (
+            "study_both_post_refit_mass_and_output_aware_selector_terms"
+        ),
+    }
+    if classification not in recommendations:
+        raise ValueError(
+            f"unexpected selector-gap classification: {classification}"
+        )
+    return {
+        **base,
+        **primary_fields,
+        "classified": True,
+        "status": classification,
+        "recommendation": recommendations[classification],
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     _apply_mechanism_gate(args)
@@ -663,11 +814,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     config = OutputGreedyConfig(
         budgets=tuple(args.budgets),
         candidate_pool_size=args.candidate_pool_size,
+        include_post_refit_mass_greedy=bool(
+            args.post_refit_mass_greedy
+        ),
         hybrid_cutoffs=tuple(args.hybrid_cutoffs),
         near_tie_relative_tolerance=args.near_tie_relative_tolerance,
     )
 
     candidate_records: List[Dict] = []
+    mass_refit_candidate_records: List[Dict] = []
     trajectory_records: List[Dict] = []
     support_overlap: List[Dict] = []
     method_records: List[Dict] = []
@@ -845,6 +1000,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             {**row, **provenance}
                             for row in result.candidate_records
                         )
+                        mass_refit_candidate_records.extend(
+                            {**row, **provenance}
+                            for row in result.mass_refit_candidate_records
+                        )
                         trajectory_records.extend(
                             {**row, **provenance}
                             for row in result.trajectory_records
@@ -876,6 +1035,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 "original_token_length": original_length,
                                 "budgets": list(args.budgets),
                                 "candidate_pool_size": args.candidate_pool_size,
+                                "include_post_refit_mass_greedy": bool(
+                                    args.post_refit_mass_greedy
+                                ),
                                 "hybrid_cutoffs": list(args.hybrid_cutoffs),
                                 "n_fit_queries": int(q_fit.shape[0]),
                                 "qfit_digest": qfit_hash,
@@ -927,6 +1089,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         method_records, candidate_records, support_overlap
     )
     hybrid_summary = build_hybrid_summary(method_records)
+    selector_gap_summary = build_mass_selector_gap_summary(
+        method_records, mass_refit_candidate_records
+    )
     gate_summary = _gate_summary(
         paired_summary,
         candidate_records,
@@ -967,8 +1132,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"early_hybrid_{early_hybrid_gate['status']}"
         )
 
+    mass_selector_gate = None
+    if args.mass_selector_gap_gate:
+        observed_unit_count = len(
+            {
+                (
+                    row.get("sample_id"),
+                    row.get("dataset_index"),
+                    row.get("layer_id"),
+                    row.get("kv_head_id"),
+                    row.get("fit_seed"),
+                )
+                for row in method_records
+            }
+        )
+        mass_selector_gate = _mass_selector_gap_gate(
+            selector_gap_summary,
+            execution_complete=bool(gate_summary["execution_complete"]),
+            expected_unit_count=(
+                len(articles) * len(selected_layers) * len(selected_heads) * len(args.seeds)
+            ),
+            observed_unit_count=observed_unit_count,
+        )
+        gate_summary["experiment"] = (
+            f"mass_selector_gap_decomposition_top{args.candidate_pool_size}"
+        )
+        gate_summary["conclusion"] = (
+            f"mass_selector_gap_{mass_selector_gate['status']}"
+        )
+    gate_summary["mass_selector_gap_gate"] = mass_selector_gate
+
     _write_jsonl(output_dir / "candidate_records.jsonl", candidate_records)
     _write_csv(output_dir / "candidate_records.csv", candidate_records)
+    _write_jsonl(
+        output_dir / "mass_refit_candidate_records.jsonl",
+        mass_refit_candidate_records,
+    )
+    _write_csv(
+        output_dir / "mass_refit_candidate_records.csv",
+        mass_refit_candidate_records,
+    )
     _write_jsonl(output_dir / "trajectory_records.jsonl", trajectory_records)
     _write_csv(output_dir / "trajectory_records.csv", trajectory_records)
     _write_jsonl(output_dir / "support_overlap.jsonl", support_overlap)
@@ -979,6 +1182,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _write_csv(output_dir / "paired_summary.csv", paired_summary)
     _write_jsonl(output_dir / "hybrid_summary.jsonl", hybrid_summary)
     _write_csv(output_dir / "hybrid_summary.csv", hybrid_summary)
+    _write_jsonl(
+        output_dir / "selector_gap_summary.jsonl", selector_gap_summary
+    )
+    _write_csv(output_dir / "selector_gap_summary.csv", selector_gap_summary)
     _write_jsonl(output_dir / "sample_metadata.jsonl", sample_metadata)
     _write_jsonl(output_dir / "diagnostics.jsonl", diagnostics)
     _write_jsonl(output_dir / "failures.jsonl", failures)
@@ -988,9 +1195,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     run_config = {
         "experiment": (
-            "mass_omp_vs_output_greedy_early_hybrid"
-            if config.hybrid_cutoffs
-            else "mass_omp_vs_output_greedy"
+            "mass_selector_gap_decomposition"
+            if config.include_post_refit_mass_greedy
+            else (
+                "mass_omp_vs_output_greedy_early_hybrid"
+                if config.hybrid_cutoffs
+                else "mass_omp_vs_output_greedy"
+            )
         ),
         "arguments": vars(args),
         "device": device,
@@ -998,6 +1209,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "kv_heads": selected_heads,
         "method_ids": [
             "mass_omp",
+            *(
+                [config.post_refit_mass_method_id]
+                if config.include_post_refit_mass_greedy
+                else []
+            ),
             *[
                 config.hybrid_method_id(cutoff)
                 for cutoff in config.hybrid_cutoffs
@@ -1005,6 +1221,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config.output_method_id,
         ],
         "hybrid_cutoffs": list(config.hybrid_cutoffs),
+        "include_post_refit_mass_greedy": bool(
+            config.include_post_refit_mass_greedy
+        ),
         "mass_solver": "lstsq_clamp",
         "value_solver": "ordinary_lstsq",
         "strict_elastic": False,
@@ -1018,8 +1237,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _progress(
         f"[done] method_records={len(method_records)} "
         f"candidate_records={len(candidate_records)} "
+        f"mass_refit_candidate_records={len(mass_refit_candidate_records)} "
         f"trajectory_records={len(trajectory_records)} "
-        f"hybrid_summary={len(hybrid_summary)} failures={len(failures)} "
+        f"hybrid_summary={len(hybrid_summary)} "
+        f"selector_gap_summary={len(selector_gap_summary)} "
+        f"failures={len(failures)} "
         f"conclusion={gate_summary['conclusion']}"
     )
     return 0 if gate_summary["execution_complete"] else 1

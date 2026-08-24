@@ -5,9 +5,11 @@ Both arms use the same mass least-squares-with-clamp beta fit and the same
 closed-form Value least-squares fit at every evaluated prefix.  Held-out
 queries are read only after the complete Q-fit trajectory has been frozen.
 
-Optional Hybrid trajectories share an Output-Greedy prefix, then resume
-Mass-OMP from that prefix by recomputing the mass residual.  They never splice
-in a suffix from the canonical Mass-OMP order.
+Optional Post-Refit-Mass-Greedy trajectories screen the same mass-correlation
+candidate pool, but select the candidate with the lowest mass objective after
+jointly refitting all support weights.  Optional Hybrid trajectories share an
+Output-Greedy prefix, then resume Mass-OMP from that prefix by recomputing the
+mass residual.  No trajectory splices in a suffix selected on another support.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ ProgressCallback = Callable[[str], None]
 
 MASS_METHOD_ID = "mass_omp"
 MASS_METHOD_NAME = "Mass-OMP"
+POST_REFIT_MASS_METHOD_NAME = "Post-Refit Mass-Greedy"
 HYBRID_FULL_GAIN_MIN_RELATIVE = 0.01
 
 
@@ -43,6 +46,7 @@ class OutputGreedyConfig:
 
     budgets: Tuple[int, ...] = (4, 8, 16, 32)
     candidate_pool_size: int = 32
+    include_post_refit_mass_greedy: bool = False
     hybrid_cutoffs: Tuple[int, ...] = ()
     near_tie_relative_tolerance: float = 1e-6
     epsilon: float = 1e-12
@@ -81,6 +85,17 @@ class OutputGreedyConfig:
             f"(Top-{self.candidate_pool_size})"
         )
 
+    @property
+    def post_refit_mass_method_id(self) -> str:
+        return f"post_refit_mass_greedy_top{self.candidate_pool_size}"
+
+    @property
+    def post_refit_mass_method_name(self) -> str:
+        return (
+            f"{POST_REFIT_MASS_METHOD_NAME} "
+            f"(Top-{self.candidate_pool_size})"
+        )
+
     def hybrid_method_id(self, cutoff: int) -> str:
         return (
             f"og_through_{int(cutoff)}_omp_tail_top"
@@ -95,6 +110,17 @@ class OutputGreedyConfig:
 
 
 @dataclass
+class _MassFit:
+    indices: Tuple[int, ...]
+    weights: torch.Tensor
+    beta: torch.Tensor
+    compact_mass: torch.Tensor = field(repr=False)
+    residual_sse: float
+    target_sse: float
+    relative_sse: float
+
+
+@dataclass
 class _SupportFit:
     indices: Tuple[int, ...]
     weights: torch.Tensor
@@ -104,6 +130,9 @@ class _SupportFit:
     fit_target_sse: float
     fit_relative_sse: float
     mass_sse_fit: float
+    mass_objective_sse_fit: float
+    mass_objective_target_sse_fit: float
+    mass_objective_relative_sse_fit: float
     design: torch.Tensor = field(repr=False)
 
 
@@ -113,6 +142,7 @@ class OutputGreedyResult:
 
     method_records: List[Dict]
     candidate_records: List[Dict]
+    mass_refit_candidate_records: List[Dict]
     trajectory_records: List[Dict]
     support_overlap: List[Dict]
     diagnostics: Dict
@@ -225,6 +255,33 @@ def _relative_sse(
     return residual_sse, target_sse, residual_sse / max(target_sse, epsilon)
 
 
+def _fit_mass_state(
+    dictionary: torch.Tensor,
+    target_mass: torch.Tensor,
+    indices: Sequence[int],
+    omp: OMPCompaction,
+    epsilon: float,
+) -> _MassFit:
+    """Fit support weights and evaluate OMP's unnormalized mass objective."""
+
+    normalized = tuple(int(index) for index in indices)
+    weights = _fit_mass_weights(dictionary, target_mass, normalized, omp)
+    index = torch.tensor(normalized, dtype=torch.long, device=dictionary.device)
+    compact_mass = dictionary.index_select(1, index) @ weights.float()
+    residual_sse, target_sse, relative_sse = _relative_sse(
+        compact_mass, target_mass, epsilon
+    )
+    return _MassFit(
+        indices=normalized,
+        weights=weights.detach().clone(),
+        beta=torch.log(weights).detach().clone(),
+        compact_mass=compact_mass.detach().clone(),
+        residual_sse=residual_sse,
+        target_sse=target_sse,
+        relative_sse=relative_sse,
+    )
+
+
 def _fit_support(
     dictionary: torch.Tensor,
     target_mass: torch.Tensor,
@@ -234,8 +291,12 @@ def _fit_support(
     epsilon: float,
 ) -> _SupportFit:
     normalized = tuple(int(index) for index in indices)
-    weights = _fit_mass_weights(dictionary, target_mass, normalized, omp)
-    design, compact_mass = _routing_design(dictionary, normalized, weights)
+    mass_fit = _fit_mass_state(
+        dictionary, target_mass, normalized, omp, epsilon
+    )
+    design, compact_mass = _routing_design(
+        dictionary, normalized, mass_fit.weights
+    )
     value = solve_value_lsq(design, target_output, ridge=0.0)
     prediction = design @ value
     fit_sse, target_sse, relative = _relative_sse(
@@ -245,13 +306,16 @@ def _fit_support(
     mass_sse = float((mass_ratio.double() - 1.0).square().mean().item())
     return _SupportFit(
         indices=normalized,
-        weights=weights.detach().clone(),
-        beta=torch.log(weights).detach().clone(),
+        weights=mass_fit.weights.detach().clone(),
+        beta=mass_fit.beta.detach().clone(),
         value=value.detach().clone(),
         fit_sse=fit_sse,
         fit_target_sse=target_sse,
         fit_relative_sse=relative,
         mass_sse_fit=mass_sse,
+        mass_objective_sse_fit=mass_fit.residual_sse,
+        mass_objective_target_sse_fit=mass_fit.target_sse,
+        mass_objective_relative_sse_fit=mass_fit.relative_sse,
         design=design.detach().clone(),
     )
 
@@ -392,6 +456,148 @@ def _continue_mass_omp_order(
     return tuple(support), records
 
 
+def _post_refit_mass_greedy_order(
+    dictionary: torch.Tensor,
+    target_mass: torch.Tensor,
+    first_key: int,
+    maximum_budget: int,
+    omp: OMPCompaction,
+    config: OutputGreedyConfig,
+    progress: Optional[ProgressCallback],
+) -> Tuple[Tuple[int, ...], List[Dict]]:
+    """Select each next Key by its exact post-refit mass objective.
+
+    Candidate screening is identical to controlled Mass-OMP, but every
+    screened candidate is temporarily appended and all support weights are
+    refitted before ranking.  The routine intentionally has no output target,
+    so neither teacher Values nor held-out queries can influence the order.
+    """
+
+    support = [int(first_key)]
+    records: List[Dict] = []
+    while len(support) < maximum_budget:
+        step = len(support) + 1
+        support_before = tuple(support)
+        current = _fit_mass_state(
+            dictionary, target_mass, support_before, omp, config.epsilon
+        )
+        residual = target_mass - current.compact_mass.float()
+        mass_scores_all = dictionary.T @ residual
+        candidates = _stable_mass_candidates(
+            mass_scores_all, support_before, config.candidate_pool_size
+        )
+        if not candidates:
+            raise RuntimeError("Post-Refit Mass-Greedy ran out of candidate Keys")
+
+        candidate_fits = {
+            candidate: _fit_mass_state(
+                dictionary,
+                target_mass,
+                (*support_before, candidate),
+                omp,
+                config.epsilon,
+            )
+            for candidate in candidates
+        }
+        mass_scores = [float(mass_scores_all[index].item()) for index in candidates]
+        post_refit_losses = [
+            candidate_fits[index].relative_sse for index in candidates
+        ]
+        correlation_order = sorted(
+            range(len(candidates)),
+            key=lambda position: (-mass_scores[position], candidates[position]),
+        )
+        post_refit_order = sorted(
+            range(len(candidates)),
+            key=lambda position: (
+                post_refit_losses[position],
+                candidates[position],
+            ),
+        )
+        correlation_best_position = correlation_order[0]
+        chosen_position = post_refit_order[0]
+        chosen = candidates[chosen_position]
+        correlation_best_loss = post_refit_losses[correlation_best_position]
+        chosen_loss = post_refit_losses[chosen_position]
+        local_improvement = correlation_best_loss - chosen_loss
+        numerical_tolerance = config.epsilon * max(
+            1.0, abs(correlation_best_loss), abs(chosen_loss)
+        )
+        if local_improvement < -numerical_tolerance:
+            raise AssertionError(
+                "Post-Refit Mass-Greedy selected a candidate worse than "
+                "the correlation top-1 under the same refit objective"
+            )
+
+        correlation_rank_by_position = {
+            position: rank
+            for rank, position in enumerate(correlation_order, start=1)
+        }
+        post_refit_rank_by_position = {
+            position: rank
+            for rank, position in enumerate(post_refit_order, start=1)
+        }
+        spearman = _spearman(mass_scores, [-loss for loss in post_refit_losses])
+        top1_agreement = chosen_position == correlation_best_position
+        relative_improvement = local_improvement / max(
+            correlation_best_loss, config.epsilon
+        )
+        for position, candidate in enumerate(candidates):
+            candidate_fit = candidate_fits[candidate]
+            records.append(
+                {
+                    "trajectory_method_id": config.post_refit_mass_method_id,
+                    "candidate_audit_state": "post_refit_mass_greedy_path",
+                    "step": int(step),
+                    "support_size_before": int(len(support_before)),
+                    "support_hash_before": support_digest(support_before),
+                    "candidate_token_index": int(candidate),
+                    "candidate_pool_size": int(len(candidates)),
+                    "candidate_pool_requested": int(config.candidate_pool_size),
+                    "candidate_mass_score": mass_scores[position],
+                    "candidate_mass_rank": int(
+                        correlation_rank_by_position[position]
+                    ),
+                    "mass_residual_sse_before": current.residual_sse,
+                    "mass_residual_l2_before": math.sqrt(current.residual_sse),
+                    "candidate_post_refit_mass_sse": candidate_fit.residual_sse,
+                    "candidate_post_refit_mass_target_sse": candidate_fit.target_sse,
+                    "candidate_post_refit_mass_relative_sse": candidate_fit.relative_sse,
+                    "candidate_post_refit_mass_rank": int(
+                        post_refit_rank_by_position[position]
+                    ),
+                    "selected_by_correlation": position == correlation_best_position,
+                    "selected_by_post_refit_mass": position == chosen_position,
+                    "correlation_top1_token_index": int(
+                        candidates[correlation_best_position]
+                    ),
+                    "post_refit_mass_best_token_index": int(chosen),
+                    "correlation_post_refit_mass_spearman": spearman,
+                    "top1_agreement": bool(top1_agreement),
+                    "correlation_top1_post_refit_mass_relative_sse": correlation_best_loss,
+                    "local_post_refit_mass_improvement": max(
+                        0.0, float(local_improvement)
+                    ),
+                    "local_post_refit_mass_improvement_relative": max(
+                        0.0, float(relative_improvement)
+                    ),
+                    "mass_solver": "lstsq_clamp",
+                    "value_solver": "not_used_during_selection",
+                    "selection_split": "q_fit",
+                    "output_aware": False,
+                }
+            )
+        support.append(chosen)
+        if progress is not None:
+            progress(
+                f"Post-Refit Mass-Greedy selected step={step}/{maximum_budget} "
+                f"token={chosen} top1_agreement={top1_agreement} "
+                f"local_mass_gain={max(0.0, local_improvement):.6g}"
+            )
+
+    return tuple(support), records
+
+
 def _first_trajectory_record(
     method_id: str,
     first_key: int,
@@ -494,6 +700,68 @@ def _output_trajectory_records(
     return records
 
 
+def _post_refit_mass_trajectory_records(
+    method_id: str,
+    first_key: int,
+    order: Sequence[int],
+    candidate_records: Sequence[Mapping],
+    target_mass: torch.Tensor,
+    maximum_budget: int,
+) -> List[Dict]:
+    """Collapse Post-Refit-Mass candidate evaluations into one trace row per step."""
+
+    records = [_first_trajectory_record(method_id, first_key, target_mass, None)]
+    for step in range(2, maximum_budget + 1):
+        selected = [
+            row
+            for row in candidate_records
+            if int(row["step"]) == step
+            and bool(row["selected_by_post_refit_mass"])
+        ]
+        if len(selected) != 1:
+            raise AssertionError(
+                "expected one Post-Refit-Mass selection at step "
+                f"{step}, got {len(selected)}"
+            )
+        row = selected[0]
+        records.append(
+            {
+                "trajectory_method_id": method_id,
+                "step": int(step),
+                "support_size_before": int(row["support_size_before"]),
+                "support_hash_before": row["support_hash_before"],
+                "selected_token_index": int(row["candidate_token_index"]),
+                "support_hash_after": support_digest(order[:step]),
+                "candidate_mass_score": row["candidate_mass_score"],
+                "candidate_post_refit_mass_relative_sse": row[
+                    "candidate_post_refit_mass_relative_sse"
+                ],
+                "candidate_post_refit_mass_rank": row[
+                    "candidate_post_refit_mass_rank"
+                ],
+                "correlation_top1_token_index": row[
+                    "correlation_top1_token_index"
+                ],
+                "top1_agreement": row["top1_agreement"],
+                "local_post_refit_mass_improvement": row[
+                    "local_post_refit_mass_improvement"
+                ],
+                "local_post_refit_mass_improvement_relative": row[
+                    "local_post_refit_mass_improvement_relative"
+                ],
+                "mass_residual_sse_before": row["mass_residual_sse_before"],
+                "mass_residual_l2_before": row["mass_residual_l2_before"],
+                "selection_rule": "post_refit_mass_greedy",
+                "recomputed_from_current_support": True,
+                "output_aware": False,
+                "hybrid_cutoff": None,
+                "is_post_switch_step": False,
+                "selection_split": "q_fit",
+            }
+        )
+    return records
+
+
 def _output_greedy_order(
     dictionary: torch.Tensor,
     target_mass: torch.Tensor,
@@ -538,8 +806,19 @@ def _output_greedy_order(
 
         mass_scores = [float(mass_scores_all[index].item()) for index in candidates]
         output_losses = [candidate_fits[index].fit_relative_sse for index in candidates]
+        post_refit_mass_losses = [
+            candidate_fits[index].mass_objective_relative_sse_fit
+            for index in candidates
+        ]
         mass_order = sorted(
             range(len(candidates)), key=lambda position: (-mass_scores[position], candidates[position])
+        )
+        post_refit_mass_order = sorted(
+            range(len(candidates)),
+            key=lambda position: (
+                post_refit_mass_losses[position],
+                candidates[position],
+            ),
         )
         output_order = sorted(
             range(len(candidates)), key=lambda position: (output_losses[position], candidates[position])
@@ -590,6 +869,10 @@ def _output_greedy_order(
         mass_rank_by_position = {
             position: rank for rank, position in enumerate(mass_order, start=1)
         }
+        post_refit_mass_rank_by_position = {
+            position: rank
+            for rank, position in enumerate(post_refit_mass_order, start=1)
+        }
         spearman = _spearman(mass_scores, [-loss for loss in output_losses])
         mass_best_output_rank = output_rank_by_position[mass_best_position]
         top1_agreement = candidates[mass_best_position] == chosen
@@ -616,10 +899,25 @@ def _output_greedy_order(
                     "mass_residual_sse_before": mass_residual_sse,
                     "mass_residual_l2_before": mass_residual_l2,
                     "candidate_mass_rank": int(mass_rank_by_position[position]),
+                    "candidate_post_refit_mass_sse": candidate_fits[
+                        candidate
+                    ].mass_objective_sse_fit,
+                    "candidate_post_refit_mass_target_sse": candidate_fits[
+                        candidate
+                    ].mass_objective_target_sse_fit,
+                    "candidate_post_refit_mass_relative_sse": post_refit_mass_losses[
+                        position
+                    ],
+                    "candidate_post_refit_mass_rank": int(
+                        post_refit_mass_rank_by_position[position]
+                    ),
                     "candidate_output_loss_fit": output_losses[position],
                     "candidate_output_rank": int(output_rank_by_position[position]),
                     "candidate_fp64_top2_loss": fp64_losses.get(position),
                     "selected_by_mass": position == mass_best_position,
+                    "selected_by_post_refit_mass": (
+                        position == post_refit_mass_order[0]
+                    ),
                     "selected_by_output": position == chosen_position,
                     "mass_best_token_index": int(candidates[mass_best_position]),
                     "output_best_token_index": int(chosen),
@@ -743,6 +1041,7 @@ def _method_record(
     epsilon: float,
     hybrid_cutoff: Optional[int] = None,
     is_full_output_greedy: bool = False,
+    is_post_refit_mass_greedy: bool = False,
 ) -> Dict:
     test = _test_metrics(problem, fit, epsilon)
     l_test = test["l_output_test"]
@@ -765,6 +1064,9 @@ def _method_record(
             None if l_test is None else float(l_test - fit.fit_relative_sse)
         ),
         "mass_sse_fit": fit.mass_sse_fit,
+        "mass_objective_sse_fit": fit.mass_objective_sse_fit,
+        "mass_objective_target_sse_fit": fit.mass_objective_target_sse_fit,
+        "mass_objective_relative_sse_fit": fit.mass_objective_relative_sse_fit,
         **test,
         "mass_solver": "lstsq_clamp",
         "value_solver": "ordinary_lstsq",
@@ -777,6 +1079,7 @@ def _method_record(
         "budget_specific_value": True,
         "hybrid_cutoff": hybrid_cutoff,
         "is_full_output_greedy": bool(is_full_output_greedy),
+        "is_post_refit_mass_greedy": bool(is_post_refit_mass_greedy),
         "is_hybrid": hybrid_cutoff is not None,
         "post_switch_evaluation": (
             hybrid_cutoff is not None and int(budget) > int(hybrid_cutoff)
@@ -891,6 +1194,25 @@ def run_output_greedy_audit(
             "reproduce the canonical Mass-OMP order"
         )
 
+    post_refit_mass_order: Optional[Tuple[int, ...]] = None
+    mass_refit_candidate_records: List[Dict] = []
+    if config.include_post_refit_mass_greedy:
+        if progress is not None:
+            progress("selecting mass-screened Post-Refit Mass-Greedy order")
+        post_refit_mass_order, mass_refit_candidate_records = (
+            _post_refit_mass_greedy_order(
+                dictionary,
+                target_mass,
+                first_key=mass_order[0],
+                maximum_budget=maximum_budget,
+                omp=omp,
+                config=config,
+                progress=progress,
+            )
+        )
+        if len(set(post_refit_mass_order)) != maximum_budget:
+            raise RuntimeError("Post-Refit Mass-Greedy returned duplicate Keys")
+
     if progress is not None:
         progress("selecting mass-screened Output-Greedy order")
     output_order, candidate_records = _output_greedy_order(
@@ -927,20 +1249,50 @@ def run_output_greedy_audit(
     states: Dict[Tuple[str, int], _SupportFit] = {}
     method_records: List[Dict] = []
     method_specs = [
-        (MASS_METHOD_ID, MASS_METHOD_NAME, mass_order, None, False),
-        *(
-            (
-                config.hybrid_method_id(cutoff),
-                config.hybrid_method_name(cutoff),
-                hybrid_orders[config.hybrid_method_id(cutoff)],
-                cutoff,
-                False,
-            )
-            for cutoff in config.hybrid_cutoffs
-        ),
-        (config.output_method_id, config.output_method_name, output_order, None, True),
+        (MASS_METHOD_ID, MASS_METHOD_NAME, mass_order, None, False, False)
     ]
-    for method_id, method_name, order, hybrid_cutoff, is_full_output_greedy in method_specs:
+    if post_refit_mass_order is not None:
+        method_specs.append(
+            (
+                config.post_refit_mass_method_id,
+                config.post_refit_mass_method_name,
+                post_refit_mass_order,
+                None,
+                False,
+                True,
+            )
+        )
+    method_specs.extend(
+        (
+            config.hybrid_method_id(cutoff),
+            config.hybrid_method_name(cutoff),
+            hybrid_orders[config.hybrid_method_id(cutoff)],
+            cutoff,
+            False,
+            False,
+        )
+        for cutoff in config.hybrid_cutoffs
+    )
+    method_specs.append(
+        (
+            config.output_method_id,
+            config.output_method_name,
+            output_order,
+            None,
+            True,
+            False,
+        )
+    )
+    for (
+        method_id,
+        method_name,
+        order,
+        hybrid_cutoff,
+        is_full_output_greedy,
+        is_post_refit_mass_greedy,
+    ) in method_specs:
+        if order is None:
+            raise AssertionError("enabled method is missing its selection order")
         for budget in config.budgets:
             fit = _fit_support(
                 dictionary,
@@ -963,6 +1315,7 @@ def run_output_greedy_audit(
                     config.epsilon,
                     hybrid_cutoff=hybrid_cutoff,
                     is_full_output_greedy=is_full_output_greedy,
+                    is_post_refit_mass_greedy=is_post_refit_mass_greedy,
                 )
             )
 
@@ -975,6 +1328,18 @@ def run_output_greedy_audit(
             mass_tail_records,
             cutoff=None,
             selection_rule="mass_omp",
+        ),
+        *(
+            _post_refit_mass_trajectory_records(
+                config.post_refit_mass_method_id,
+                mass_order[0],
+                post_refit_mass_order,
+                mass_refit_candidate_records,
+                target_mass,
+                maximum_budget,
+            )
+            if post_refit_mass_order is not None
+            else []
         ),
         *_output_trajectory_records(
             config.output_method_id,
@@ -1022,11 +1387,19 @@ def run_output_greedy_audit(
         "qfit_multiset_digest": qfit_multiset_hash,
     }
     candidate_records = [{**common, **row} for row in candidate_records]
+    mass_refit_candidate_records = [
+        {**common, **row} for row in mass_refit_candidate_records
+    ]
     trajectory_records = [{**common, **row} for row in trajectory_records]
     diagnostics = {
         **common,
         "mass_method_id": MASS_METHOD_ID,
         "output_method_id": config.output_method_id,
+        "post_refit_mass_method_id": (
+            config.post_refit_mass_method_id
+            if config.include_post_refit_mass_greedy
+            else None
+        ),
         "candidate_pool_size": config.candidate_pool_size,
         "mass_selection_precision": "fp32_dictionary",
         "hybrid_cutoffs": list(config.hybrid_cutoffs),
@@ -1035,10 +1408,18 @@ def run_output_greedy_audit(
         ],
         "maximum_budget": maximum_budget,
         "candidate_evaluation_count": len(candidate_records),
+        "mass_refit_candidate_evaluation_count": len(
+            mass_refit_candidate_records
+        ),
         "trajectory_record_count": len(trajectory_records),
         "shared_first_key": int(mass_order[0]),
         "mass_order_unique": len(set(mass_order)) == maximum_budget,
         "output_order_unique": len(set(output_order)) == maximum_budget,
+        "post_refit_mass_order_unique": (
+            None
+            if post_refit_mass_order is None
+            else len(set(post_refit_mass_order)) == maximum_budget
+        ),
         "mass_continuation_matches_canonical": True,
         "hybrid_orders_unique": all(
             len(set(order)) == maximum_budget
@@ -1051,11 +1432,17 @@ def run_output_greedy_audit(
     return OutputGreedyResult(
         method_records=method_records,
         candidate_records=candidate_records,
+        mass_refit_candidate_records=mass_refit_candidate_records,
         trajectory_records=trajectory_records,
         support_overlap=overlap,
         diagnostics=diagnostics,
         orders={
             MASS_METHOD_ID: mass_order,
+            **(
+                {config.post_refit_mass_method_id: post_refit_mass_order}
+                if post_refit_mass_order is not None
+                else {}
+            ),
             **hybrid_orders,
             config.output_method_id: output_order,
         },
@@ -1216,6 +1603,270 @@ def _prefix_overlap(left: Mapping, right: Mapping) -> Optional[float]:
     if not left_indices and not right_indices:
         return 1.0
     return len(left_indices & right_indices) / max(len(left_indices | right_indices), 1)
+
+
+def build_mass_selector_gap_summary(
+    method_records: Sequence[Mapping],
+    mass_refit_candidate_records: Sequence[Mapping],
+    full_gain_min_relative: float = HYBRID_FULL_GAIN_MIN_RELATIVE,
+    epsilon: float = 1e-12,
+) -> List[Dict]:
+    """Decompose Output-Greedy headroom into proxy and objective gaps."""
+
+    if full_gain_min_relative <= 0 or epsilon <= 0:
+        raise ValueError("selector-gap tolerances must be positive")
+    unit_fields = (
+        "sample_id",
+        "dataset_index",
+        "layer_id",
+        "kv_head_id",
+        "fit_seed",
+    )
+    paired_fields = (*unit_fields, "budget_tokens")
+    method_groups = _group_rows(method_records, paired_fields)
+    chosen_refit_rows = [
+        row
+        for row in mass_refit_candidate_records
+        if bool(row.get("selected_by_post_refit_mass"))
+    ]
+    candidate_by_unit = _group_rows(chosen_refit_rows, unit_fields)
+
+    pair_rows: List[Dict] = []
+    for key, rows in sorted(method_groups.items(), key=lambda item: str(item[0])):
+        by_method = {str(row["method_id"]): row for row in rows}
+        post_refit_ids = [
+            method_id
+            for method_id in by_method
+            if method_id.startswith("post_refit_mass_greedy_top")
+        ]
+        output_ids = [
+            method_id
+            for method_id in by_method
+            if method_id.startswith("output_greedy_top")
+        ]
+        if (
+            MASS_METHOD_ID not in by_method
+            or len(post_refit_ids) != 1
+            or len(output_ids) != 1
+        ):
+            continue
+        mass = by_method[MASS_METHOD_ID]
+        post_refit = by_method[post_refit_ids[0]]
+        output = by_method[output_ids[0]]
+        budget = int(key[-1])
+        unit_key = key[:-1]
+        candidate_steps = [
+            row
+            for row in candidate_by_unit.get(unit_key, [])
+            if int(row["step"]) <= budget
+        ]
+
+        mass_test = mass.get("l_output_test")
+        post_refit_test = post_refit.get("l_output_test")
+        output_test = output.get("l_output_test")
+        output_gain_test = _relative_gain(mass_test, output_test, epsilon)
+        post_refit_gain_test = _relative_gain(
+            mass_test, post_refit_test, epsilon
+        )
+        output_gain_fit = _relative_gain(
+            mass.get("l_output_fit"), output.get("l_output_fit"), epsilon
+        )
+        post_refit_gain_fit = _relative_gain(
+            mass.get("l_output_fit"), post_refit.get("l_output_fit"), epsilon
+        )
+        mass_objective_gain_fit = _relative_gain(
+            mass.get("mass_objective_relative_sse_fit"),
+            post_refit.get("mass_objective_relative_sse_fit"),
+            epsilon,
+        )
+        pair_rows.append(
+            {
+                "record_type": "selector_gap_pair_unit",
+                **{field: value for field, value in zip(paired_fields, key)},
+                "mass_method_id": MASS_METHOD_ID,
+                "post_refit_mass_method_id": post_refit_ids[0],
+                "output_method_id": output_ids[0],
+                "mass_l_output_fit": mass.get("l_output_fit"),
+                "post_refit_mass_l_output_fit": post_refit.get("l_output_fit"),
+                "output_l_output_fit": output.get("l_output_fit"),
+                "mass_l_output_test": mass_test,
+                "post_refit_mass_l_output_test": post_refit_test,
+                "output_l_output_test": output_test,
+                "full_output_gain_fit_relative": output_gain_fit,
+                "post_refit_mass_gain_fit_relative": post_refit_gain_fit,
+                "full_output_gain_test_relative": output_gain_test,
+                "post_refit_mass_gain_test_relative": post_refit_gain_test,
+                "mass_objective_gain_fit_relative": mass_objective_gain_fit,
+                "mass_mass_objective_relative_sse_fit": mass.get(
+                    "mass_objective_relative_sse_fit"
+                ),
+                "post_refit_mass_objective_relative_sse_fit": post_refit.get(
+                    "mass_objective_relative_sse_fit"
+                ),
+                "output_mass_objective_relative_sse_fit": output.get(
+                    "mass_objective_relative_sse_fit"
+                ),
+                "mass_post_refit_prefix_overlap": _prefix_overlap(
+                    mass, post_refit
+                ),
+                "post_refit_output_prefix_overlap": _prefix_overlap(
+                    post_refit, output
+                ),
+                "mass_output_prefix_overlap": _prefix_overlap(mass, output),
+                "post_refit_mass_beats_mass_output_test": (
+                    post_refit_gain_test is not None
+                    and post_refit_gain_test > 0.0
+                ),
+                "mass_fit_improvement_translates_to_output_test": (
+                    mass_objective_gain_fit is not None
+                    and mass_objective_gain_fit > 0.0
+                    and post_refit_gain_test is not None
+                    and post_refit_gain_test > 0.0
+                ),
+                "prm_selected_step_count": len(candidate_steps),
+                "prm_correlation_top1_agreement_rate": (
+                    None
+                    if not candidate_steps
+                    else sum(bool(row["top1_agreement"]) for row in candidate_steps)
+                    / len(candidate_steps)
+                ),
+                "prm_median_local_mass_improvement_relative": _median(
+                    row.get("local_post_refit_mass_improvement_relative")
+                    for row in candidate_steps
+                ),
+                "paired": True,
+            }
+        )
+
+    seed_fields = (
+        "sample_id",
+        "dataset_index",
+        "layer_id",
+        "fit_seed",
+        "budget_tokens",
+    )
+    seed_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(pair_rows, seed_fields).items(), key=lambda item: str(item[0])
+    ):
+        full_gain = _median(
+            row.get("full_output_gain_test_relative") for row in rows
+        )
+        post_refit_gain = _median(
+            row.get("post_refit_mass_gain_test_relative") for row in rows
+        )
+        denominator_valid = (
+            full_gain is not None and full_gain > full_gain_min_relative
+        )
+        seed_rows.append(
+            {
+                "record_type": "selector_gap_seed_head_median",
+                **{field: value for field, value in zip(seed_fields, key)},
+                "paired_head_count": len(rows),
+                "head_median_full_output_gain_fit_relative": _median(
+                    row.get("full_output_gain_fit_relative") for row in rows
+                ),
+                "head_median_post_refit_mass_gain_fit_relative": _median(
+                    row.get("post_refit_mass_gain_fit_relative") for row in rows
+                ),
+                "head_median_full_output_gain_test_relative": full_gain,
+                "head_median_post_refit_mass_gain_test_relative": post_refit_gain,
+                "head_median_mass_objective_gain_fit_relative": _median(
+                    row.get("mass_objective_gain_fit_relative") for row in rows
+                ),
+                "proxy_recovery_denominator_valid": denominator_valid,
+                "proxy_recovery_test": (
+                    None
+                    if not denominator_valid or post_refit_gain is None
+                    else post_refit_gain / full_gain
+                ),
+                "post_refit_mass_gain_positive": (
+                    post_refit_gain is not None and post_refit_gain > 0.0
+                ),
+                "head_median_mass_post_refit_prefix_overlap": _median(
+                    row.get("mass_post_refit_prefix_overlap") for row in rows
+                ),
+                "head_median_post_refit_output_prefix_overlap": _median(
+                    row.get("post_refit_output_prefix_overlap") for row in rows
+                ),
+                "head_median_prm_correlation_top1_agreement_rate": _median(
+                    row.get("prm_correlation_top1_agreement_rate") for row in rows
+                ),
+                "head_median_prm_local_mass_improvement_relative": _median(
+                    row.get("prm_median_local_mass_improvement_relative")
+                    for row in rows
+                ),
+                "mass_fit_translation_head_count": sum(
+                    bool(row["mass_fit_improvement_translates_to_output_test"])
+                    for row in rows
+                ),
+            }
+        )
+
+    budget_fields = ("sample_id", "dataset_index", "layer_id", "budget_tokens")
+    budget_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(seed_rows, budget_fields).items(), key=lambda item: str(item[0])
+    ):
+        valid_recoveries = [
+            row["proxy_recovery_test"]
+            for row in rows
+            if row.get("proxy_recovery_test") is not None
+        ]
+        median_recovery = _median(valid_recoveries)
+        budget = int(key[-1])
+        if budget != 16:
+            classification = "not_primary_budget"
+        elif len(valid_recoveries) < 2:
+            classification = "inconclusive_no_full_og_gap"
+        elif median_recovery is not None and median_recovery >= 0.70:
+            classification = "correlation_proxy_dominated"
+        elif median_recovery is not None and median_recovery <= 0.30:
+            classification = "mass_output_objective_dominated"
+        else:
+            classification = "mixed_proxy_and_objective_gap"
+        budget_rows.append(
+            {
+                "record_type": "selector_gap_budget_seed_summary",
+                **{field: value for field, value in zip(budget_fields, key)},
+                "seed_count": len(rows),
+                "valid_proxy_recovery_seed_count": len(valid_recoveries),
+                "positive_post_refit_mass_gain_seed_count": sum(
+                    bool(row["post_refit_mass_gain_positive"]) for row in rows
+                ),
+                "median_seed_head_median_full_output_gain_test_relative": _median(
+                    row.get("head_median_full_output_gain_test_relative")
+                    for row in rows
+                ),
+                "median_seed_head_median_post_refit_mass_gain_test_relative": _median(
+                    row.get("head_median_post_refit_mass_gain_test_relative")
+                    for row in rows
+                ),
+                "median_seed_proxy_recovery_test": median_recovery,
+                "median_seed_head_median_mass_objective_gain_fit_relative": _median(
+                    row.get("head_median_mass_objective_gain_fit_relative")
+                    for row in rows
+                ),
+                "median_seed_head_median_mass_post_refit_prefix_overlap": _median(
+                    row.get("head_median_mass_post_refit_prefix_overlap")
+                    for row in rows
+                ),
+                "median_seed_head_median_post_refit_output_prefix_overlap": _median(
+                    row.get("head_median_post_refit_output_prefix_overlap")
+                    for row in rows
+                ),
+                "median_seed_head_median_prm_correlation_top1_agreement_rate": _median(
+                    row.get("head_median_prm_correlation_top1_agreement_rate")
+                    for row in rows
+                ),
+                "median_seed_head_median_prm_local_mass_improvement_relative": _median(
+                    row.get("head_median_prm_local_mass_improvement_relative")
+                    for row in rows
+                ),
+                "mechanism_classification": classification,
+            }
+        )
+    return [*pair_rows, *seed_rows, *budget_rows]
 
 
 def build_hybrid_summary(
@@ -1450,11 +2101,13 @@ __all__ = [
     "HYBRID_FULL_GAIN_MIN_RELATIVE",
     "MASS_METHOD_ID",
     "MASS_METHOD_NAME",
+    "POST_REFIT_MASS_METHOD_NAME",
     "OutputGreedyConfig",
     "OutputGreedyProblem",
     "OutputGreedyResult",
     "TestQueryGroup",
     "build_hybrid_summary",
+    "build_mass_selector_gap_summary",
     "build_output_greedy_paired_summary",
     "run_output_greedy_audit",
     "support_digest",

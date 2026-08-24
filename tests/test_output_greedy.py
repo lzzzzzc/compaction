@@ -1,5 +1,6 @@
 import math
 import unittest
+from unittest import mock
 
 import torch
 
@@ -11,12 +12,16 @@ from compaction.analysis.output_greedy import (
     OutputGreedyProblem,
     TestQueryGroup,
     _continue_mass_omp_order,
+    _fit_mass_state,
     _fit_support,
     _output_greedy_order,
+    _post_refit_mass_greedy_order,
     _positive_dictionary,
     build_hybrid_summary,
+    build_mass_selector_gap_summary,
     build_output_greedy_paired_summary,
     run_output_greedy_audit,
+    support_digest,
     tensor_digest,
     tensor_row_multiset_digest,
 )
@@ -24,6 +29,7 @@ from scripts.run_output_greedy_audit import (
     _apply_mechanism_gate,
     _early_hybrid_gate,
     _gate_summary,
+    _mass_selector_gap_gate,
     build_parser,
 )
 
@@ -112,6 +118,180 @@ class OutputGreedyCoreTest(unittest.TestCase):
         self.assertEqual(output_best["candidate_token_index"], 1)
         self.assertFalse(output_best["top1_agreement"])
         self.assertGreater(output_best["mass_to_output_regret"], 0.0)
+        self.assertEqual(
+            sum(row["selected_by_post_refit_mass"] for row in records), 1
+        )
+        self.assertTrue(
+            all("candidate_post_refit_mass_relative_sse" in row for row in records)
+        )
+
+    def test_post_refit_mass_can_disagree_with_correlation_top1(self):
+        dictionary = torch.tensor(
+            [
+                [1.2876813, 1.8047062, 1.5738028, 0.5278937, 0.6703159],
+                [1.7597516, 0.1100041, 1.6603340, 1.6144319, 0.9890764],
+                [0.6757616, 0.6290087, 0.5842522, 0.9456450, 1.0586417],
+                [1.1516449, 1.9914505, 1.6060576, 1.2821405, 1.9790243],
+                [0.5090865, 0.4044029, 1.2638253, 0.1834898, 0.1677925],
+                [1.0782888, 0.9857914, 1.8426188, 1.2955298, 1.0768235],
+            ]
+        )
+        target_mass = dictionary.sum(dim=1)
+        config = OutputGreedyConfig(
+            budgets=(4,),
+            candidate_pool_size=4,
+            include_post_refit_mass_greedy=True,
+        )
+        with mock.patch(
+            "compaction.analysis.output_greedy.solve_value_lsq"
+        ) as solve_value:
+            order, records = _post_refit_mass_greedy_order(
+                dictionary,
+                target_mass,
+                first_key=0,
+                maximum_budget=4,
+                omp=make_omp(),
+                config=config,
+                progress=None,
+            )
+        solve_value.assert_not_called()
+        correlation = next(row for row in records if row["selected_by_correlation"])
+        post_refit = next(
+            row for row in records if row["selected_by_post_refit_mass"]
+        )
+        self.assertEqual(correlation["candidate_token_index"], 1)
+        self.assertEqual(post_refit["candidate_token_index"], 4)
+        self.assertEqual(order[:2], (0, 4))
+        self.assertGreater(post_refit["local_post_refit_mass_improvement"], 0.0)
+        self.assertFalse(post_refit["top1_agreement"])
+        canonical, _ = _continue_mass_omp_order(
+            dictionary, target_mass, (0,), 4, make_omp()
+        )
+        self.assertNotEqual(order[:2], canonical[:2])
+        step_three = [row for row in records if row["step"] == 3]
+        self.assertTrue(step_three)
+        self.assertTrue(
+            all(
+                row["support_hash_before"] == support_digest(order[:2])
+                for row in step_three
+            )
+        )
+        self.assertTrue(
+            all(
+                row["support_hash_before"] != support_digest(canonical[:2])
+                for row in step_three
+            )
+        )
+        before = _fit_mass_state(
+            dictionary, target_mass, (0,), make_omp(), 1e-12
+        )
+        after = _fit_mass_state(
+            dictionary, target_mass, (0, 4), make_omp(), 1e-12
+        )
+        self.assertNotAlmostEqual(
+            float(before.weights[0].item()),
+            float(after.weights[0].item()),
+            places=4,
+        )
+
+    def test_post_refit_mass_matches_omp_for_orthogonal_equal_norm_atoms(self):
+        dictionary = torch.eye(5)
+        target_mass = torch.tensor([1.0, 5.0, 4.0, 3.0, 2.0])
+        omp_order, _ = _continue_mass_omp_order(
+            dictionary, target_mass, (0,), 4, make_omp()
+        )
+        config = OutputGreedyConfig(
+            budgets=(4,),
+            candidate_pool_size=4,
+            include_post_refit_mass_greedy=True,
+        )
+        post_refit_order, records = _post_refit_mass_greedy_order(
+            dictionary,
+            target_mass,
+            first_key=0,
+            maximum_budget=4,
+            omp=make_omp(),
+            config=config,
+            progress=None,
+        )
+        self.assertEqual(post_refit_order, omp_order)
+        self.assertTrue(
+            all(
+                row["candidate_post_refit_mass_relative_sse"]
+                <= row["correlation_top1_post_refit_mass_relative_sse"] + 1e-12
+                for row in records
+                if row["selected_by_post_refit_mass"]
+            )
+        )
+
+    def test_post_refit_mass_tie_breaks_by_token_index(self):
+        dictionary = torch.eye(4)
+        target_mass = torch.tensor([1.0, 2.0, 2.0, 0.5])
+        config = OutputGreedyConfig(
+            budgets=(2,),
+            candidate_pool_size=3,
+            include_post_refit_mass_greedy=True,
+        )
+        order, records = _post_refit_mass_greedy_order(
+            dictionary,
+            target_mass,
+            first_key=0,
+            maximum_budget=2,
+            omp=make_omp(),
+            config=config,
+            progress=None,
+        )
+        by_token = {row["candidate_token_index"]: row for row in records}
+        self.assertEqual(
+            by_token[1]["candidate_post_refit_mass_relative_sse"],
+            by_token[2]["candidate_post_refit_mass_relative_sse"],
+        )
+        self.assertEqual(order, (0, 1))
+        self.assertEqual(by_token[1]["candidate_post_refit_mass_rank"], 1)
+        self.assertEqual(by_token[2]["candidate_post_refit_mass_rank"], 2)
+        self.assertTrue(by_token[1]["selected_by_post_refit_mass"])
+
+    def test_post_refit_mass_order_ignores_values_and_heldout_queries(self):
+        config = OutputGreedyConfig(
+            budgets=(2, 3),
+            candidate_pool_size=3,
+            include_post_refit_mass_greedy=True,
+        )
+        first_problem = make_problem(23, 0.0)
+        second_problem = make_problem(23, 9.0)
+        second_problem.full_v = second_problem.full_v.flip(0) + 4.0
+        first = run_output_greedy_audit(first_problem, make_omp(), config)
+        second = run_output_greedy_audit(second_problem, make_omp(), config)
+        baseline = run_output_greedy_audit(
+            make_problem(23, 0.0),
+            make_omp(),
+            OutputGreedyConfig(budgets=(2, 3), candidate_pool_size=3),
+        )
+        method_id = config.post_refit_mass_method_id
+        self.assertEqual(first.orders[method_id], second.orders[method_id])
+        for budget in config.budgets:
+            self.assertTrue(
+                torch.equal(
+                    first.states[(method_id, budget)].beta,
+                    second.states[(method_id, budget)].beta,
+                )
+            )
+        self.assertEqual(len(first.mass_refit_candidate_records), 2 * 3)
+        self.assertEqual(len(first.candidate_records), len(baseline.candidate_records))
+        self.assertEqual(len(first.trajectory_records), 3 * config.budgets[-1])
+        self.assertTrue(
+            all(
+                row["value_solver"] == "not_used_during_selection"
+                for row in first.mass_refit_candidate_records
+            )
+        )
+        self.assertTrue(
+            all(
+                not isinstance(value, torch.Tensor)
+                for row in first.mass_refit_candidate_records
+                for value in row.values()
+            )
+        )
 
     def test_first_key_is_shared_and_orders_are_nested_unique(self):
         result = run_output_greedy_audit(
@@ -347,6 +527,194 @@ class OutputGreedySummaryAndCliTest(unittest.TestCase):
                     "--early-hybrid-gate",
                 ]
             )
+
+    def test_mass_selector_gap_gate_freezes_smoke_protocol(self):
+        args = build_parser().parse_args(
+            [
+                "--output-dir",
+                "out",
+                "--mass-selector-gap-gate",
+                "--start-article",
+                "9",
+                "--budgets",
+                "2,3",
+                "--hybrid-cutoffs",
+                "3",
+            ]
+        )
+        _apply_mechanism_gate(args)
+        self.assertEqual(args.start_article, 0)
+        self.assertEqual(args.n_articles, 1)
+        self.assertEqual(args.layers, "18")
+        self.assertEqual(args.kv_heads, "all")
+        self.assertEqual(args.seeds, (0, 1, 2))
+        self.assertEqual(args.budgets, (4, 8, 16))
+        self.assertEqual(args.hybrid_cutoffs, ())
+        self.assertEqual(args.candidate_pool_size, 32)
+        self.assertTrue(args.post_refit_mass_greedy)
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(
+                [
+                    "--output-dir",
+                    "out",
+                    "--early-hybrid-gate",
+                    "--mass-selector-gap-gate",
+                ]
+            )
+
+    def test_mass_selector_gap_summary_and_classification(self):
+        methods = []
+        mass_refit_candidates = []
+        for seed in range(3):
+            for head in range(2):
+                common = {
+                    "sample_id": "toy",
+                    "dataset_index": 0,
+                    "layer_id": 18,
+                    "kv_head_id": head,
+                    "fit_seed": seed,
+                    "budget_tokens": 16,
+                    "l_output_fit": 1.0,
+                    "l_output_test": 1.0,
+                    "mass_objective_relative_sse_fit": 0.20,
+                    "support_indices": "0,1,2,3",
+                }
+                methods.extend(
+                    [
+                        {**common, "method_id": "mass_omp"},
+                        {
+                            **common,
+                            "method_id": "post_refit_mass_greedy_top32",
+                            "l_output_fit": 0.95,
+                            "l_output_test": 0.95,
+                            "mass_objective_relative_sse_fit": 0.10,
+                            "support_indices": "0,1,4,5",
+                        },
+                        {
+                            **common,
+                            "method_id": "output_greedy_top32",
+                            "l_output_fit": 0.90,
+                            "l_output_test": 0.90,
+                            "mass_objective_relative_sse_fit": 0.15,
+                            "support_indices": "0,1,6,7",
+                        },
+                    ]
+                )
+                mass_refit_candidates.append(
+                    {
+                        "sample_id": "toy",
+                        "dataset_index": 0,
+                        "layer_id": 18,
+                        "kv_head_id": head,
+                        "fit_seed": seed,
+                        "step": 2,
+                        "selected_by_post_refit_mass": True,
+                        "top1_agreement": head == 0,
+                        "local_post_refit_mass_improvement_relative": 0.20,
+                    }
+                )
+        summary = build_mass_selector_gap_summary(
+            methods, mass_refit_candidates
+        )
+        pair_rows = [
+            row
+            for row in summary
+            if row["record_type"] == "selector_gap_pair_unit"
+        ]
+        seed_rows = [
+            row
+            for row in summary
+            if row["record_type"] == "selector_gap_seed_head_median"
+        ]
+        budget = next(
+            row
+            for row in summary
+            if row["record_type"] == "selector_gap_budget_seed_summary"
+        )
+        self.assertEqual(len(pair_rows), 6)
+        self.assertEqual(len(seed_rows), 3)
+        self.assertAlmostEqual(budget["median_seed_proxy_recovery_test"], 0.5)
+        self.assertEqual(
+            budget["mechanism_classification"],
+            "mixed_proxy_and_objective_gap",
+        )
+        self.assertEqual(budget["valid_proxy_recovery_seed_count"], 3)
+        self.assertEqual(budget["positive_post_refit_mass_gain_seed_count"], 3)
+        self.assertAlmostEqual(
+            budget[
+                "median_seed_head_median_prm_correlation_top1_agreement_rate"
+            ],
+            0.5,
+        )
+        gate = _mass_selector_gap_gate(
+            summary,
+            execution_complete=True,
+            expected_unit_count=24,
+            observed_unit_count=24,
+        )
+        self.assertTrue(gate["classified"])
+        self.assertEqual(gate["status"], "mixed_proxy_and_objective_gap")
+
+        for post_refit_loss, expected in (
+            (0.925, "correlation_proxy_dominated"),
+            (0.975, "mass_output_objective_dominated"),
+        ):
+            classified_methods = [
+                {
+                    **row,
+                    "l_output_test": post_refit_loss,
+                }
+                if row["method_id"].startswith("post_refit_mass_greedy_top")
+                else dict(row)
+                for row in methods
+            ]
+            classified_summary = build_mass_selector_gap_summary(
+                classified_methods, mass_refit_candidates
+            )
+            classified_gate = _mass_selector_gap_gate(
+                classified_summary,
+                execution_complete=True,
+                expected_unit_count=24,
+                observed_unit_count=24,
+            )
+            self.assertEqual(classified_gate["status"], expected)
+
+        no_gap_methods = [
+            {
+                **row,
+                "l_output_test": 0.995,
+            }
+            if row["method_id"].startswith("output_greedy_top")
+            else dict(row)
+            for row in methods
+        ]
+        no_gap_summary = build_mass_selector_gap_summary(
+            no_gap_methods, mass_refit_candidates
+        )
+        no_gap_gate = _mass_selector_gap_gate(
+            no_gap_summary,
+            execution_complete=True,
+            expected_unit_count=24,
+            observed_unit_count=24,
+        )
+        self.assertFalse(no_gap_gate["classified"])
+        self.assertEqual(no_gap_gate["status"], "inconclusive_no_full_og_gap")
+
+        trend_methods = [
+            {**row, "budget_tokens": 8}
+            for row in methods
+        ]
+        trend_summary = build_mass_selector_gap_summary(
+            trend_methods, mass_refit_candidates
+        )
+        trend_budget = next(
+            row
+            for row in trend_summary
+            if row["record_type"] == "selector_gap_budget_seed_summary"
+        )
+        self.assertEqual(
+            trend_budget["mechanism_classification"], "not_primary_budget"
+        )
 
     def test_hybrid_summary_retention_and_post_switch_filter(self):
         base = {

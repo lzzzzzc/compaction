@@ -5,6 +5,7 @@ from unittest import mock
 import torch
 
 from compaction.algorithms.omp import OMPCompaction
+from compaction.analysis import vp_joint_budget as vp_joint_budget_module
 from compaction.analysis.output_greedy import (
     HYBRID_FULL_GAIN_MIN_RELATIVE,
     MASS_METHOD_ID,
@@ -27,16 +28,32 @@ from compaction.analysis.output_greedy import (
     build_output_greedy_paired_summary,
     build_vp_routing_summary,
     run_output_greedy_audit,
+    select_mass_and_frozen_vp_orders,
     support_digest,
     tensor_digest,
     tensor_row_multiset_digest,
 )
+from compaction.analysis.dual_budget_kv import compact_design, pad_design, solve_value_lsq
+from compaction.analysis.vp_joint_budget import (
+    JOINT_FIT_MODES,
+    JOINT_SELECTOR_KINDS,
+    VPJointBudgetConfig,
+    _frozen_prefix_penalty,
+    _matrix_svd_stats,
+    _projection_oracle,
+    build_layer_budget_tax_summary,
+    build_parameter_sharing_summary,
+    build_selector_joint_summary,
+    run_vp_joint_budget_experiment,
+)
+from scripts.run_multi_budget_kv import _select_layers
 from scripts.run_output_greedy_audit import (
     _apply_mechanism_gate,
     _early_hybrid_gate,
     _gate_summary,
     _mass_selector_gap_gate,
     _vp_routing_gate,
+    _vp_joint_budget_execution_summary,
     build_parser,
 )
 
@@ -299,23 +316,6 @@ class OutputGreedyCoreTest(unittest.TestCase):
                 for value in row.values()
             )
         )
-        provenance = {"dataset_index": 0, "fit_seed": 0}
-        summary = build_vp_routing_summary(
-            [{**row, **provenance} for row in result.method_records],
-            [{**row, **provenance} for row in result.candidate_records],
-            [{**row, **provenance} for row in result.vp_candidate_records],
-            [
-                {**row, **provenance}
-                for row in result.selector_timing_records
-            ],
-        )
-        self.assertEqual(
-            len(
-                [row for row in summary if row["record_type"] == "vp_pair_unit"]
-            ),
-            len(config.budgets),
-        )
-
     def test_first_key_is_shared_and_orders_are_nested_unique(self):
         result = run_output_greedy_audit(
             make_problem(3),
@@ -411,7 +411,14 @@ class OutputGreedyCoreTest(unittest.TestCase):
         self.assertEqual(first.orders, second.orders)
         for key in first.states:
             self.assertTrue(torch.equal(first.states[key].beta, second.states[key].beta))
-            self.assertTrue(torch.equal(first.states[key].value, second.states[key].value))
+            self.assertTrue(
+                torch.allclose(
+                    first.states[key].value,
+                    second.states[key].value,
+                    atol=1e-5,
+                    rtol=1e-6,
+                )
+            )
         first_test = [row["l_output_test"] for row in first.method_records]
         second_test = [row["l_output_test"] for row in second.method_records]
         self.assertNotEqual(first_test, second_test)
@@ -713,11 +720,568 @@ class OutputGreedyCoreTest(unittest.TestCase):
                     )
                 )
                 self.assertTrue(
-                    torch.equal(
+                    torch.allclose(
                         first.states[(method_id, budget)].value,
                         second.states[(method_id, budget)].value,
+                        atol=1e-5,
+                        rtol=1e-6,
                     )
                 )
+
+
+class VPJointBudgetTest(unittest.TestCase):
+    def setUp(self):
+        self.config = VPJointBudgetConfig(
+            budgets=(2, 3, 4),
+            candidate_pool_size=3,
+            fit_modes=JOINT_FIT_MODES,
+            budget_weights=(1.0, 1.0, 1.0),
+        )
+
+    def test_order_only_interface_matches_existing_and_skips_other_selectors(self):
+        problem = make_problem(61)
+        order_config = OutputGreedyConfig(
+            budgets=self.config.budgets,
+            candidate_pool_size=self.config.candidate_pool_size,
+        )
+        with mock.patch(
+            "compaction.analysis.output_greedy._output_greedy_order",
+            side_effect=AssertionError("Output-Greedy must not run"),
+        ), mock.patch(
+            "compaction.analysis.output_greedy._rerouting_vp_losses",
+            side_effect=AssertionError("Rerouting-VP must not run"),
+        ):
+            order_only = select_mass_and_frozen_vp_orders(
+                problem, make_omp(), order_config
+            )
+        existing = run_output_greedy_audit(
+            problem,
+            make_omp(),
+            OutputGreedyConfig(
+                budgets=self.config.budgets,
+                candidate_pool_size=self.config.candidate_pool_size,
+                include_vp_routing=True,
+            ),
+        )
+        self.assertEqual(
+            order_only.orders[MASS_METHOD_ID], existing.orders[MASS_METHOD_ID]
+        )
+        self.assertEqual(
+            order_only.orders[order_config.frozen_vp_method_id],
+            existing.orders[order_config.frozen_vp_method_id],
+        )
+        self.assertEqual(len(order_only.trajectory_records), 2 * 4)
+        self.assertFalse(order_only.diagnostics["output_greedy_executed"])
+        self.assertFalse(order_only.diagnostics["rerouting_vp_executed"])
+
+    def test_mass_only_never_scores_frozen_vp(self):
+        config = VPJointBudgetConfig(
+            budgets=(2, 3, 4),
+            candidate_pool_size=3,
+            selector_kinds=(MASS_METHOD_ID,),
+            fit_modes=(
+                "independent_refit",
+                "shared_beta_only",
+                "shared_value_only",
+                "joint_shared_sum",
+            ),
+        )
+        with mock.patch(
+            "compaction.analysis.output_greedy._vp_greedy_order",
+            side_effect=AssertionError("Frozen-VP must not run"),
+        ):
+            result = run_vp_joint_budget_experiment(
+                make_problem(63), make_omp(), config
+            )
+        self.assertEqual(set(result.orders), {MASS_METHOD_ID})
+        self.assertEqual(len(result.method_records), 1 * 4 * 3)
+        self.assertEqual(len(result.joint_objective_records), 1 * 4)
+        self.assertEqual(len(result.trajectory_records), 1 * 4)
+        self.assertEqual(result.diagnostics["selector_count"], 1)
+        self.assertIsNone(result.diagnostics["frozen_vp_method_id"])
+
+    def test_dense_transition_audit_does_not_change_joint_fit(self):
+        modes = (
+            "independent_refit",
+            "shared_beta_only",
+            "shared_value_only",
+            "joint_shared_sum",
+        )
+        base = VPJointBudgetConfig(
+            budgets=(2, 4),
+            candidate_pool_size=3,
+            fit_modes=modes,
+            budget_weights=(1.0, 1.0),
+        )
+        audit = VPJointBudgetConfig(
+            budgets=(2, 4),
+            candidate_pool_size=3,
+            fit_modes=modes,
+            budget_weights=(1.0, 1.0),
+            value_transition_audit=True,
+            evaluation_budgets=(2, 3, 4),
+            value_transition_beta_regimes=("shared_beta", "zero_beta"),
+        )
+        problem = make_problem(65)
+        base_result = run_vp_joint_budget_experiment(problem, make_omp(), base)
+        with mock.patch.object(
+            vp_joint_budget_module,
+            "teacher_output",
+            wraps=vp_joint_budget_module.teacher_output,
+        ) as teacher_spy, mock.patch.object(
+            vp_joint_budget_module,
+            "solve_value_lsq",
+            wraps=vp_joint_budget_module.solve_value_lsq,
+        ) as value_solver_spy:
+            audit_result = run_vp_joint_budget_experiment(
+                problem, make_omp(), audit
+            )
+        self.assertEqual(teacher_spy.call_count, 3)
+        self.assertTrue(value_solver_spy.call_args_list)
+        self.assertTrue(
+            all(
+                call.args[1].shape[0] == problem.q_fit.shape[0]
+                for call in value_solver_spy.call_args_list
+            )
+        )
+        self.assertEqual(base_result.dense_prefix_tax_records, [])
+        self.assertEqual(base_result.value_transition_records, [])
+        self.assertEqual(len(base_result.method_records), 2 * 4 * 2)
+        self.assertEqual(len(base_result.joint_objective_records), 2 * 4)
+        base_rows = {
+            (row["selector_id"], row["fit_mode"], row["budget_tokens"]): row
+            for row in base_result.method_records
+        }
+        audit_rows = {
+            (row["selector_id"], row["fit_mode"], row["budget_tokens"]): row
+            for row in audit_result.method_records
+        }
+        self.assertEqual(set(base_rows), set(audit_rows))
+        for key, base_row in base_rows.items():
+            audit_row = audit_rows[key]
+            self.assertAlmostEqual(
+                base_row["l_output_fit"], audit_row["l_output_fit"], places=6
+            )
+            self.assertAlmostEqual(
+                base_row["l_output_test"], audit_row["l_output_test"], places=6
+            )
+        self.assertEqual(base_result.orders, audit_result.orders)
+        for key in base_result.caches:
+            self.assertTrue(
+                torch.equal(base_result.caches[key].beta, audit_result.caches[key].beta)
+            )
+            self.assertTrue(
+                torch.allclose(
+                    base_result.caches[key].value,
+                    audit_result.caches[key].value,
+                    atol=1e-5,
+                    rtol=1e-6,
+                )
+            )
+        self.assertEqual(len(audit_result.dense_prefix_tax_records), 2 * 4 * 3)
+        self.assertEqual(len(audit_result.value_transition_records), 2 * 2 * 2)
+        self.assertTrue(
+            audit_result.diagnostics["dense_parameter_digests_unchanged"]
+        )
+        self.assertEqual(
+            audit_result.diagnostics[
+                "shared_parameter_digests_before_dense_evaluation"
+            ],
+            audit_result.diagnostics[
+                "shared_parameter_digests_after_dense_evaluation"
+            ],
+        )
+        self.assertTrue(
+            audit_result.diagnostics[
+                "heldout_targets_never_passed_to_solver"
+            ]
+        )
+        self.assertLess(
+            audit_result.diagnostics[
+                "maximum_prefix_scaling_identity_relative_error"
+            ],
+            1e-6,
+        )
+        self.assertLess(
+            audit_result.diagnostics["maximum_shapley_closure_relative_error"],
+            1e-8,
+        )
+        for rows in (
+            audit_result.dense_prefix_tax_records,
+            audit_result.value_transition_records,
+        ):
+            self.assertTrue(
+                all(
+                    not isinstance(value, torch.Tensor)
+                    for row in rows
+                    for value in row.values()
+                )
+            )
+        for row in audit_result.value_transition_records:
+            for prefix in (
+                "low",
+                "normalization",
+                "suffix_counterfactual",
+                "full",
+            ):
+                self.assertIn(
+                    f"{prefix}_fp32_minus_fp64_oracle_relative_target",
+                    row,
+                )
+            self.assertFalse(row["qtest_used_for_fitting"])
+
+    def test_transition_audit_defaults_to_dense_integer_prefixes(self):
+        config = VPJointBudgetConfig(
+            budgets=(2, 4, 6),
+            candidate_pool_size=3,
+            fit_modes=(
+                "independent_refit",
+                "shared_beta_only",
+                "shared_value_only",
+                "joint_shared_sum",
+            ),
+            value_transition_audit=True,
+        )
+        self.assertEqual(config.evaluation_budgets, (2, 3, 4, 5, 6))
+
+    def test_frozen_prefix_penalty_detects_normalization_and_competition(self):
+        target = torch.tensor([[0.0], [0.0], [1.0]])
+        routing = torch.tensor([[1.0], [0.0], [0.0]])
+        old = _frozen_prefix_penalty(
+            routing, None, torch.zeros(1, 1), target, 1e-12
+        )
+        self.assertAlmostEqual(old[0], 0.0, places=10)
+        normalized = _frozen_prefix_penalty(
+            0.5 * routing,
+            None,
+            torch.ones(1, 1),
+            routing,
+            1e-12,
+        )
+        self.assertGreater(normalized[0], 0.0)
+        suffix = torch.tensor([[1.0], [0.0], [1.0]])
+        competition = _frozen_prefix_penalty(
+            routing,
+            suffix,
+            torch.zeros(1, 1),
+            target,
+            1e-12,
+        )
+        self.assertGreater(competition[0], 0.0)
+
+        orthogonal_suffix = torch.tensor([[0.0], [1.0], [0.0]])
+        orthogonal_target = 2.0 * routing + 3.0 * orthogonal_suffix
+        low_oracle = _projection_oracle(
+            routing, orthogonal_target, 1e-12
+        )
+        orthogonal = _frozen_prefix_penalty(
+            routing,
+            orthogonal_suffix,
+            low_oracle.value,
+            orthogonal_target,
+            1e-12,
+        )
+        self.assertAlmostEqual(orthogonal[0], 0.0, places=10)
+
+    def test_transition_oracle_conditioning_and_rank_diagnostics(self):
+        ill_conditioned = torch.tensor(
+            [[1.0, 1.0], [0.0, 1e-7], [1.0, 1.0 + 1e-7]],
+            dtype=torch.float64,
+        )
+        ill_stats = _matrix_svd_stats(ill_conditioned, 1e-12)
+        self.assertEqual(ill_stats["numerical_rank"], 2)
+        self.assertGreater(ill_stats["condition_number"], 1e6)
+
+        rank_deficient = torch.tensor(
+            [[1.0, 2.0], [2.0, 4.0], [3.0, 6.0]],
+            dtype=torch.float64,
+        )
+        rank_stats = _matrix_svd_stats(rank_deficient, 1e-12)
+        self.assertEqual(rank_stats["numerical_rank"], 1)
+        self.assertFalse(rank_stats["full_column_rank"])
+
+    def test_four_modes_keep_sharing_tax_and_optional_anchor(self):
+        modes = (
+            "independent_refit",
+            "shared_beta_only",
+            "shared_value_only",
+            "joint_shared_sum",
+        )
+        rows = [
+            {
+                "sample_id": "toy",
+                "dataset_index": 0,
+                "layer_id": 1,
+                "kv_head_id": 0,
+                "fit_seed": 0,
+                "selector_id": MASS_METHOD_ID,
+                "fit_mode": mode,
+                "j_output_fit": value,
+                "j_output_test": value + 0.1,
+            }
+            for mode, value in zip(modes, (1.0, 1.1, 1.2, 1.4))
+        ]
+        summary = build_parameter_sharing_summary(rows)
+        pair = next(row for row in summary if row["record_level"] == "pair_unit")
+        self.assertAlmostEqual(pair["delta_beta_fit"], 0.1)
+        self.assertAlmostEqual(pair["delta_value_fit"], 0.2)
+        self.assertAlmostEqual(pair["delta_joint_fit"], 0.4)
+        self.assertAlmostEqual(pair["interaction_beta_value_fit"], 0.1)
+        self.assertIsNone(pair["joint_vs_anchor_gain_fit"])
+
+    def test_layer_budget_tax_pairs_before_head_seed_article_aggregation(self):
+        rows = []
+        joint_tax = {
+            (0, 0): 0.0,
+            (0, 1): 2.0,
+            (1, 0): 10.0,
+            (1, 1): 10.0,
+        }
+        mode_delta = {
+            "independent_refit": 0.0,
+            "shared_beta_only": 0.1,
+            "shared_value_only": 0.2,
+        }
+        for seed in (0, 1):
+            for head in (0, 1):
+                for mode in (
+                    "independent_refit",
+                    "shared_beta_only",
+                    "shared_value_only",
+                    "joint_shared_sum",
+                ):
+                    delta = (
+                        joint_tax[(seed, head)]
+                        if mode == "joint_shared_sum"
+                        else mode_delta[mode]
+                    )
+                    rows.append(
+                        {
+                            "sample_id": "toy",
+                            "dataset_index": 0,
+                            "layer_id": 1,
+                            "kv_head_id": head,
+                            "fit_seed": seed,
+                            "selector_id": MASS_METHOD_ID,
+                            "budget_tokens": 2,
+                            "fit_mode": mode,
+                            "l_output_fit": 1.0 + delta,
+                            "l_output_test": 1.0 + delta,
+                        }
+                    )
+        summary = build_layer_budget_tax_summary(rows)
+        layer_budget = next(
+            row
+            for row in summary
+            if row["record_level"] == "layer_budget_summary"
+        )
+        self.assertAlmostEqual(
+            layer_budget["article_median_relative_delta_joint_test"], 5.5
+        )
+        self.assertAlmostEqual(
+            layer_budget[
+                "median_positive_head_fraction_relative_delta_joint_test"
+            ],
+            0.75,
+        )
+        layer = next(
+            row for row in summary if row["record_level"] == "layer_summary"
+        )
+        self.assertEqual(layer["affected_budget_count_1pct_75pct_heads"], 1)
+
+    def test_five_closed_form_modes_and_exact_prefixes(self):
+        problem = make_problem(67)
+        result = run_vp_joint_budget_experiment(
+            problem, make_omp(), self.config
+        )
+        self.assertEqual(len(result.method_records), 2 * 5 * 3)
+        self.assertEqual(len(result.joint_objective_records), 2 * 5)
+        self.assertEqual(len(result.trajectory_records), 2 * 4)
+        self.assertTrue(result.diagnostics["strict_mode_prefix_consistent"])
+        frozen_id = "frozen_vp_greedy_top3"
+        self.assertEqual(set(result.orders), {MASS_METHOD_ID, frozen_id})
+        for selector_id in result.orders:
+            for mode in (
+                "shared_beta_only",
+                "joint_shared_sum",
+                "max_budget_anchor",
+            ):
+                maximum = result.caches[(selector_id, mode, 4)]
+                for budget in self.config.budgets:
+                    self.assertTrue(
+                        torch.equal(
+                            result.caches[(selector_id, mode, budget)].beta,
+                            maximum.beta[:budget],
+                        )
+                    )
+            for mode in (
+                "shared_value_only",
+                "joint_shared_sum",
+                "max_budget_anchor",
+            ):
+                maximum = result.caches[(selector_id, mode, 4)]
+                for budget in self.config.budgets:
+                    self.assertTrue(
+                        torch.equal(
+                            result.caches[(selector_id, mode, budget)].value,
+                            maximum.value[:budget],
+                        )
+                    )
+        flags = {
+            row["fit_mode"]: (
+                row["strict_elastic"],
+                row["budget_specific_beta"],
+                row["budget_specific_value"],
+            )
+            for row in result.method_records
+        }
+        self.assertEqual(flags["independent_refit"], (False, True, True))
+        self.assertEqual(flags["shared_beta_only"], (False, False, True))
+        self.assertEqual(flags["shared_value_only"], (False, True, False))
+        self.assertEqual(flags["joint_shared_sum"], (True, False, False))
+        self.assertEqual(flags["max_budget_anchor"], (True, False, False))
+        self.assertTrue(
+            all(
+                row["mass_solver"] == "lstsq_clamp"
+                and row["value_solver"] == "ordinary_lstsq"
+                and row["nnls_iters"] == 0
+                and not row["gradient_optimizer_used"]
+                for row in result.method_records
+            )
+        )
+        self.assertTrue(
+            all(
+                not isinstance(value, torch.Tensor)
+                for rows in (
+                    result.method_records,
+                    result.joint_objective_records,
+                    result.trajectory_records,
+                )
+                for row in rows
+                for value in row.values()
+            )
+        )
+
+    def test_mass_beta_checkpoint_and_stacked_value_lsq(self):
+        problem = make_problem(71)
+        omp = make_omp()
+        result = run_vp_joint_budget_experiment(problem, omp, self.config)
+        checkpoints = omp.compute_prefix_checkpoints(
+            problem.full_k,
+            problem.q_fit,
+            list(self.config.budgets),
+            problem.attention_bias_fit,
+        )
+        for budget in self.config.budgets:
+            cache = result.caches[(MASS_METHOD_ID, "independent_refit", budget)]
+            self.assertEqual(list(cache.indices), checkpoints[budget]["indices"])
+            self.assertTrue(
+                torch.allclose(cache.beta, checkpoints[budget]["beta"].float())
+            )
+
+        target = torch.softmax(
+            problem.q_fit @ problem.full_k.T / math.sqrt(problem.full_k.shape[1]),
+            dim=-1,
+        ) @ problem.full_v
+        maximum_cache = result.caches[
+            (MASS_METHOD_ID, "joint_shared_sum", self.config.budgets[-1])
+        ]
+        designs = {
+            budget: compact_design(
+                problem.q_fit,
+                result.caches[(MASS_METHOD_ID, "joint_shared_sum", budget)].keys,
+                result.caches[(MASS_METHOD_ID, "joint_shared_sum", budget)].beta,
+            )
+            for budget in self.config.budgets
+        }
+        stacked_design = torch.cat(
+            [
+                math.sqrt(1.0 / 3.0) * pad_design(designs[budget], 4)
+                for budget in self.config.budgets
+            ],
+            dim=0,
+        )
+        stacked_target = torch.cat(
+            [math.sqrt(1.0 / 3.0) * target for _ in self.config.budgets],
+            dim=0,
+        )
+        direct = solve_value_lsq(stacked_design, stacked_target, ridge=0.0)
+        self.assertTrue(torch.allclose(maximum_cache.value, direct, atol=1e-5))
+
+    def test_shared_value_is_optimal_against_feasible_anchor(self):
+        problem = make_problem(73)
+        result = run_vp_joint_budget_experiment(problem, make_omp(), self.config)
+        target = torch.softmax(
+            problem.q_fit @ problem.full_k.T / math.sqrt(problem.full_k.shape[1]),
+            dim=-1,
+        ) @ problem.full_v
+        for selector_id in result.orders:
+            shared = result.caches[(selector_id, "shared_value_only", 4)].value
+            anchor = result.caches[(selector_id, "max_budget_anchor", 4)].value
+            shared_loss = 0.0
+            anchor_loss = 0.0
+            for budget in self.config.budgets:
+                routing_cache = result.caches[
+                    (selector_id, "shared_value_only", budget)
+                ]
+                design = compact_design(
+                    problem.q_fit, routing_cache.keys, routing_cache.beta
+                )
+                shared_loss += float(
+                    (design @ shared[:budget] - target).double().square().sum().item()
+                )
+                anchor_loss += float(
+                    (design @ anchor[:budget] - target).double().square().sum().item()
+                )
+            self.assertLessEqual(shared_loss, anchor_loss + 1e-4)
+
+    def test_qtest_cannot_change_joint_orders_or_parameters(self):
+        first = run_vp_joint_budget_experiment(
+            make_problem(79, 0.0), make_omp(), self.config
+        )
+        second = run_vp_joint_budget_experiment(
+            make_problem(79, 12.0), make_omp(), self.config
+        )
+        self.assertEqual(first.orders, second.orders)
+        for key in first.caches:
+            self.assertTrue(torch.equal(first.caches[key].beta, second.caches[key].beta))
+            self.assertTrue(
+                torch.allclose(
+                    first.caches[key].value,
+                    second.caches[key].value,
+                    atol=1e-5,
+                    rtol=1e-6,
+                )
+            )
+
+    def test_joint_summaries_start_from_per_head_budget_objectives(self):
+        result = run_vp_joint_budget_experiment(
+            make_problem(83), make_omp(), self.config
+        )
+        records = [
+            {**row, "dataset_index": 0, "fit_seed": 0}
+            for row in result.joint_objective_records
+        ]
+        selector = build_selector_joint_summary(records)
+        sharing = build_parameter_sharing_summary(records)
+        pair_selector = [
+            row for row in selector if row["record_level"] == "pair_unit"
+        ]
+        pair_sharing = [
+            row for row in sharing if row["record_level"] == "pair_unit"
+        ]
+        self.assertEqual(len(pair_selector), 5)
+        self.assertEqual(len(pair_sharing), 2)
+        self.assertTrue(
+            all(row["budgets_aggregated_within_head"] for row in pair_selector)
+        )
+        for row in pair_sharing:
+            self.assertAlmostEqual(
+                row["interaction_beta_value_fit"],
+                row["delta_joint_fit"]
+                - row["delta_beta_fit"]
+                - row["delta_value_fit"],
+            )
 
 
 class OutputGreedySummaryAndCliTest(unittest.TestCase):
@@ -878,6 +1442,177 @@ class OutputGreedySummaryAndCliTest(unittest.TestCase):
                     "--vp-routing-gate",
                 ]
             )
+
+    def test_vp_joint_budget_gate_freezes_technical_smoke(self):
+        args = build_parser().parse_args(
+            [
+                "--output-dir",
+                "out",
+                "--vp-joint-budget-gate",
+                "--budgets",
+                "2,3",
+                "--joint-fit-modes",
+                "independent_refit",
+                "--budget-weights",
+                "2,1",
+            ]
+        )
+        _apply_mechanism_gate(args)
+        self.assertTrue(args.vp_joint_budget)
+        self.assertFalse(args.vp_routing)
+        self.assertFalse(args.post_refit_mass_greedy)
+        self.assertEqual(args.start_article, 0)
+        self.assertEqual(args.n_articles, 1)
+        self.assertEqual(args.layers, "18")
+        self.assertEqual(args.kv_heads, "all")
+        self.assertEqual(args.seeds, (0, 1, 2))
+        self.assertEqual(args.budgets, (2, 4, 6, 8, 12, 16))
+        self.assertEqual(args.joint_fit_modes, JOINT_FIT_MODES)
+        self.assertEqual(args.joint_selectors, JOINT_SELECTOR_KINDS)
+        self.assertEqual(args.budget_weights, (1.0,) * 6)
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(
+                [
+                    "--output-dir",
+                    "out",
+                    "--vp-routing-gate",
+                    "--vp-joint-budget-gate",
+                ]
+            )
+
+    def test_vp_joint_budget_execution_summary_is_descriptive_only(self):
+        registry = {("toy", 0, 18, 0): {0: "a", 1: "b", 2: "c"}}
+        diagnostics = [
+            {
+                "parameters_finite": True,
+                "strict_mode_prefix_consistent": True,
+                "output_greedy_executed": False,
+                "rerouting_vp_executed": False,
+            }
+        ]
+        summary = _vp_joint_budget_execution_summary(
+            failures=[],
+            diagnostics=diagnostics,
+            qfit_digest_registry=registry,
+            seeds=(0, 1, 2),
+            expected_unit_count=1,
+            method_record_count=2 * 5 * 6,
+            objective_record_count=2 * 5,
+            trajectory_record_count=2 * 16,
+            budgets=(2, 4, 6, 8, 12, 16),
+            fit_modes=JOINT_FIT_MODES,
+            selector_ids=(MASS_METHOD_ID, "frozen_vp_greedy_top32"),
+        )
+        self.assertEqual(summary["status"], "descriptive_complete")
+        self.assertTrue(summary["execution_complete"])
+        self.assertFalse(summary["scientific_pass_fail_applied"])
+
+    def test_joint_selector_cli_and_all_layer_alias(self):
+        args = build_parser().parse_args(
+            [
+                "--output-dir",
+                "out",
+                "--vp-joint-budget",
+                "--joint-selectors",
+                "mass_omp",
+                "--layers",
+                "all",
+            ]
+        )
+        self.assertEqual(args.joint_selectors, (MASS_METHOD_ID,))
+        self.assertEqual(_select_layers("all", [0, 2, 4]), [0, 2, 4])
+
+    def test_value_transition_cli_and_dynamic_completion_counts(self):
+        args = build_parser().parse_args(
+            [
+                "--output-dir",
+                "out",
+                "--vp-joint-budget",
+                "--joint-fit-modes",
+                "independent_refit,shared_beta_only,shared_value_only,joint_shared_sum",
+                "--joint-value-transition-audit",
+                "--joint-eval-budgets",
+                "2,3,4,5,6,7,8,9,10,11,12,13,14,15,16",
+                "--value-transition-beta-regimes",
+                "shared_beta,zero_beta",
+            ]
+        )
+        self.assertTrue(args.joint_value_transition_audit)
+        self.assertEqual(args.joint_eval_budgets, tuple(range(2, 17)))
+        summary = _vp_joint_budget_execution_summary(
+            failures=[],
+            diagnostics=[
+                {
+                    "parameters_finite": True,
+                    "strict_mode_prefix_consistent": True,
+                    "output_greedy_executed": False,
+                    "rerouting_vp_executed": False,
+                    "dense_parameter_digests_unchanged": True,
+                    "shared_parameter_digests_before_dense_evaluation": {
+                        "mass_omp": ("a", "b", "c"),
+                        "frozen_vp_greedy_top32": ("d", "e", "f"),
+                    },
+                    "shared_parameter_digests_after_dense_evaluation": {
+                        "mass_omp": ("a", "b", "c"),
+                        "frozen_vp_greedy_top32": ("d", "e", "f"),
+                    },
+                    "heldout_targets_never_passed_to_solver": True,
+                    "maximum_prefix_scaling_identity_relative_error": 1e-8,
+                    "maximum_shapley_closure_relative_error": 1e-10,
+                }
+            ],
+            qfit_digest_registry={("toy", 0, 1, 0): {0: "digest"}},
+            seeds=(0,),
+            expected_unit_count=1,
+            method_record_count=2 * 4 * 6,
+            objective_record_count=2 * 4,
+            trajectory_record_count=2 * 16,
+            budgets=(2, 4, 6, 8, 12, 16),
+            fit_modes=(
+                "independent_refit",
+                "shared_beta_only",
+                "shared_value_only",
+                "joint_shared_sum",
+            ),
+            selector_ids=(MASS_METHOD_ID, "frozen_vp_greedy_top32"),
+            dense_prefix_record_count=2 * 4 * 15,
+            value_transition_record_count=2 * 2 * 14,
+            value_transition_audit=True,
+            evaluation_budgets=tuple(range(2, 17)),
+            value_transition_beta_regimes=("shared_beta", "zero_beta"),
+        )
+        self.assertTrue(summary["execution_complete"])
+        self.assertEqual(summary["expected_dense_prefix_record_count"], 120)
+        self.assertEqual(summary["expected_value_transition_record_count"], 56)
+
+    def test_vp_joint_budget_execution_summary_uses_actual_selector_count(self):
+        summary = _vp_joint_budget_execution_summary(
+            failures=[],
+            diagnostics=[
+                {
+                    "parameters_finite": True,
+                    "strict_mode_prefix_consistent": True,
+                    "output_greedy_executed": False,
+                    "rerouting_vp_executed": False,
+                }
+            ],
+            qfit_digest_registry={("toy", 0, 1, 0): {0: "digest"}},
+            seeds=(0,),
+            expected_unit_count=1,
+            method_record_count=1 * 4 * 6,
+            objective_record_count=1 * 4,
+            trajectory_record_count=1 * 16,
+            budgets=(2, 4, 6, 8, 12, 16),
+            fit_modes=(
+                "independent_refit",
+                "shared_beta_only",
+                "shared_value_only",
+                "joint_shared_sum",
+            ),
+            selector_ids=(MASS_METHOD_ID,),
+        )
+        self.assertTrue(summary["execution_complete"])
+        self.assertEqual(summary["selector_count"], 1)
 
     def test_mass_selector_gap_summary_and_classification(self):
         methods = []

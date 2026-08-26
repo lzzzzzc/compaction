@@ -20,7 +20,9 @@ import torch
 
 from compaction.algorithms.omp import OMPCompaction
 from compaction.analysis.output_greedy import (
+    FROZEN_VP_SELECTOR_KIND,
     HYBRID_FULL_GAIN_MIN_RELATIVE,
+    MASS_METHOD_ID,
     VP_FULL_GAIN_MIN_RELATIVE,
     OutputGreedyConfig,
     OutputGreedyProblem,
@@ -32,6 +34,16 @@ from compaction.analysis.output_greedy import (
     run_output_greedy_audit,
     tensor_digest,
     tensor_row_multiset_digest,
+)
+from compaction.analysis.vp_joint_budget import (
+    JOINT_FIT_MODES,
+    JOINT_SELECTOR_KINDS,
+    VALUE_TRANSITION_BETA_REGIMES,
+    VPJointBudgetConfig,
+    build_layer_budget_tax_summary,
+    build_parameter_sharing_summary,
+    build_selector_joint_summary,
+    run_vp_joint_budget_experiment,
 )
 from scripts.run_multi_budget_kv import (
     DEFAULT_MODEL_NAME,
@@ -79,12 +91,43 @@ OUTPUT_FILES = {
     "selector_gap_summary.jsonl",
     "vp_routing_summary.csv",
     "vp_routing_summary.jsonl",
+    "joint_budget_method_records.csv",
+    "joint_budget_method_records.jsonl",
+    "joint_objective_records.csv",
+    "joint_objective_records.jsonl",
+    "selector_joint_summary.csv",
+    "selector_joint_summary.jsonl",
+    "parameter_sharing_summary.csv",
+    "parameter_sharing_summary.jsonl",
+    "layer_budget_tax_summary.csv",
+    "layer_budget_tax_summary.jsonl",
+    "dense_prefix_tax_records.csv",
+    "dense_prefix_tax_records.jsonl",
+    "value_transition_records.csv",
+    "value_transition_records.jsonl",
     "sample_metadata.jsonl",
     "diagnostics.jsonl",
     "gate_summary.json",
     "failures.jsonl",
     "run_config.json",
 }
+
+
+def _comma_floats(value: str) -> Tuple[float, ...]:
+    try:
+        result = tuple(float(item.strip()) for item in value.split(",") if item.strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected comma-separated numbers") from exc
+    if not result:
+        raise argparse.ArgumentTypeError("expected at least one number")
+    return result
+
+
+def _comma_strings(value: str) -> Tuple[str, ...]:
+    result = tuple(item.strip() for item in value.split(",") if item.strip())
+    if not result:
+        raise argparse.ArgumentTypeError("expected at least one comma-separated value")
+    return result
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -136,6 +179,61 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--near-tie-relative-tolerance", type=float, default=1e-6
     )
+    parser.add_argument(
+        "--vp-joint-budget",
+        action="store_true",
+        help=(
+            "Run selected Mass-OMP/Frozen-VP orders, then evaluate the "
+            "registered multi-budget closed-form beta/Value sharing modes."
+        ),
+    )
+    parser.add_argument(
+        "--joint-fit-modes",
+        type=_comma_strings,
+        default=JOINT_FIT_MODES,
+        help="Comma-separated joint-budget fit modes.",
+    )
+    parser.add_argument(
+        "--joint-selectors",
+        type=_comma_strings,
+        default=JOINT_SELECTOR_KINDS,
+        help=(
+            "Comma-separated joint-budget selectors from "
+            "{mass_omp,frozen_vp}."
+        ),
+    )
+    parser.add_argument(
+        "--budget-weights",
+        type=_comma_floats,
+        default=None,
+        help=(
+            "Positive comma-separated multi-budget weights; omitted means "
+            "equal normalized weights."
+        ),
+    )
+    parser.add_argument(
+        "--joint-value-transition-audit",
+        action="store_true",
+        help=(
+            "After fitting the registered joint budgets, freeze all shared "
+            "parameters and audit dense prefixes plus adjacent Value transitions."
+        ),
+    )
+    parser.add_argument(
+        "--joint-eval-budgets",
+        type=_comma_ints,
+        default=(),
+        help=(
+            "Optional dense evaluation-only budgets; these never enter the "
+            "joint fitting objective."
+        ),
+    )
+    parser.add_argument(
+        "--value-transition-beta-regimes",
+        type=_comma_strings,
+        default=VALUE_TRANSITION_BETA_REGIMES,
+        help="Comma-separated transition controls from {shared_beta,zero_beta}.",
+    )
     parser.add_argument("--nnls-iters", type=int, default=0)
     parser.add_argument("--nnls-lower-bound", type=float, default=None)
     parser.add_argument("--nnls-upper-bound", type=float, default=None)
@@ -183,6 +281,14 @@ def build_parser() -> argparse.ArgumentParser:
             "budgets 4,8,16, Top-32 fixed-budget VP-Routing smoke."
         ),
     )
+    gate_group.add_argument(
+        "--vp-joint-budget-gate",
+        action="store_true",
+        help=(
+            "Freeze the article-0/layer-18/all-heads technical smoke for "
+            "Mass-OMP versus Frozen-VP with six-budget joint LS fitting."
+        ),
+    )
     parser.add_argument("--verbose-queries", action="store_true")
     return parser
 
@@ -193,6 +299,7 @@ def _apply_mechanism_gate(args: argparse.Namespace) -> None:
         and not args.early_hybrid_gate
         and not args.mass_selector_gap_gate
         and not args.vp_routing_gate
+        and not args.vp_joint_budget_gate
     ):
         return
     args.start_article = 0
@@ -209,7 +316,17 @@ def _apply_mechanism_gate(args: argparse.Namespace) -> None:
     args.nnls_iters = 0
     args.post_refit_mass_greedy = bool(args.mass_selector_gap_gate)
     args.vp_routing = bool(args.vp_routing_gate)
-    if args.early_hybrid_gate:
+    args.vp_joint_budget = bool(args.vp_joint_budget_gate)
+    if args.vp_joint_budget_gate:
+        args.budgets = (2, 4, 6, 8, 12, 16)
+        args.hybrid_cutoffs = ()
+        args.joint_fit_modes = JOINT_FIT_MODES
+        args.joint_selectors = JOINT_SELECTOR_KINDS
+        args.budget_weights = (1.0,) * 6
+        args.joint_value_transition_audit = False
+        args.joint_eval_budgets = ()
+        args.value_transition_beta_regimes = VALUE_TRANSITION_BETA_REGIMES
+    elif args.early_hybrid_gate:
         args.budgets = (4, 8, 16)
         args.hybrid_cutoffs = (2, 4, 8)
     elif args.mass_selector_gap_gate or args.vp_routing_gate:
@@ -259,6 +376,78 @@ def _validate_args(args: argparse.Namespace) -> None:
         and args.nnls_upper_bound <= args.nnls_lower_bound
     ):
         raise ValueError("nnls-upper-bound must exceed nnls-lower-bound")
+    joint_modes = tuple(str(value) for value in args.joint_fit_modes)
+    if not joint_modes or len(set(joint_modes)) != len(joint_modes):
+        raise ValueError("joint-fit-modes must be non-empty and unique")
+    unknown_joint_modes = sorted(set(joint_modes) - set(JOINT_FIT_MODES))
+    if unknown_joint_modes:
+        raise ValueError(f"unknown joint fit modes: {unknown_joint_modes}")
+    joint_selectors = tuple(str(value) for value in args.joint_selectors)
+    if not joint_selectors or len(set(joint_selectors)) != len(joint_selectors):
+        raise ValueError("joint-selectors must be non-empty and unique")
+    unknown_joint_selectors = sorted(
+        set(joint_selectors) - set(JOINT_SELECTOR_KINDS)
+    )
+    if unknown_joint_selectors:
+        raise ValueError(
+            f"unknown joint-budget selectors: {unknown_joint_selectors}"
+        )
+    if args.budget_weights is not None:
+        weights = tuple(float(value) for value in args.budget_weights)
+        if len(weights) != len(budgets):
+            raise ValueError("budget-weights must contain one value per budget")
+        if any(value <= 0 or not math.isfinite(value) for value in weights):
+            raise ValueError("budget-weights must be finite and positive")
+    eval_budgets = tuple(int(value) for value in args.joint_eval_budgets)
+    if eval_budgets:
+        if eval_budgets[0] <= 1 or any(
+            left >= right for left, right in zip(eval_budgets, eval_budgets[1:])
+        ):
+            raise ValueError(
+                "joint-eval-budgets must be strictly increasing and larger than one"
+            )
+        if eval_budgets[-1] > budgets[-1]:
+            raise ValueError("joint-eval-budgets cannot exceed the fit maximum")
+        if not set(budgets).issubset(set(eval_budgets)):
+            raise ValueError("joint-eval-budgets must contain every fit budget")
+    beta_regimes = tuple(str(value) for value in args.value_transition_beta_regimes)
+    if not beta_regimes or len(set(beta_regimes)) != len(beta_regimes):
+        raise ValueError(
+            "value-transition-beta-regimes must be non-empty and unique"
+        )
+    unknown_beta_regimes = sorted(
+        set(beta_regimes) - set(VALUE_TRANSITION_BETA_REGIMES)
+    )
+    if unknown_beta_regimes:
+        raise ValueError(
+            f"unknown value-transition beta regimes: {unknown_beta_regimes}"
+        )
+    if args.joint_value_transition_audit:
+        if not args.vp_joint_budget:
+            raise ValueError(
+                "joint-value-transition-audit requires --vp-joint-budget"
+            )
+        if not set(
+            (
+                "independent_refit",
+                "shared_beta_only",
+                "shared_value_only",
+                "joint_shared_sum",
+            )
+        ).issubset(set(joint_modes)):
+            raise ValueError(
+                "joint-value-transition-audit requires all four sharing-tax modes"
+            )
+    elif eval_budgets:
+        raise ValueError(
+            "joint-eval-budgets require --joint-value-transition-audit"
+        )
+    if args.vp_joint_budget:
+        if args.post_refit_mass_greedy or args.vp_routing or hybrid_cutoffs:
+            raise ValueError(
+                "vp-joint-budget cannot enable PRM, fixed-budget VP audit, "
+                "or Hybrid trajectories"
+            )
 
 
 def _git_state() -> Dict[str, object]:
@@ -935,6 +1124,148 @@ def _vp_routing_gate(
     }
 
 
+def _vp_joint_budget_execution_summary(
+    *,
+    failures: Sequence[Mapping],
+    diagnostics: Sequence[Mapping],
+    qfit_digest_registry: Mapping[Tuple, Mapping[int, str]],
+    seeds: Sequence[int],
+    expected_unit_count: int,
+    method_record_count: int,
+    objective_record_count: int,
+    trajectory_record_count: int,
+    budgets: Sequence[int],
+    fit_modes: Sequence[str],
+    selector_ids: Sequence[str],
+    dense_prefix_record_count: int = 0,
+    value_transition_record_count: int = 0,
+    value_transition_audit: bool = False,
+    evaluation_budgets: Sequence[int] = (),
+    value_transition_beta_regimes: Sequence[str] = (),
+) -> Dict:
+    """Technical completeness check; deliberately no scientific threshold."""
+
+    expected_method_records = (
+        expected_unit_count * len(selector_ids) * len(fit_modes) * len(budgets)
+    )
+    expected_objective_records = (
+        expected_unit_count * len(selector_ids) * len(fit_modes)
+    )
+    expected_trajectory_records = (
+        expected_unit_count * len(selector_ids) * max(budgets)
+    )
+    expected_dense_prefix_records = (
+        expected_unit_count
+        * len(selector_ids)
+        * 4
+        * len(evaluation_budgets)
+        if value_transition_audit
+        else 0
+    )
+    expected_value_transition_records = (
+        expected_unit_count
+        * len(selector_ids)
+        * len(value_transition_beta_regimes)
+        * max(0, len(evaluation_budgets) - 1)
+        if value_transition_audit
+        else 0
+    )
+    digests_complete_and_distinct = bool(qfit_digest_registry) and all(
+        set(by_seed) == set(seeds)
+        and len(set(by_seed.values())) == len(seeds)
+        for by_seed in qfit_digest_registry.values()
+    )
+    parameters_finite = bool(diagnostics) and all(
+        bool(row.get("parameters_finite")) for row in diagnostics
+    )
+    strict_prefix_consistent = bool(diagnostics) and all(
+        bool(row.get("strict_mode_prefix_consistent")) for row in diagnostics
+    )
+    order_only_boundary = bool(diagnostics) and all(
+        row.get("output_greedy_executed") is False
+        and row.get("rerouting_vp_executed") is False
+        for row in diagnostics
+    )
+    transition_invariants = bool(diagnostics) and all(
+        bool(row.get("dense_parameter_digests_unchanged", True))
+        and (
+            not value_transition_audit
+            or (
+                row.get("shared_parameter_digests_before_dense_evaluation")
+                is not None
+                and set(
+                    row.get(
+                        "shared_parameter_digests_before_dense_evaluation"
+                    )
+                )
+                == set(selector_ids)
+                and row.get(
+                    "shared_parameter_digests_before_dense_evaluation"
+                )
+                == row.get(
+                    "shared_parameter_digests_after_dense_evaluation"
+                )
+                and bool(
+                    row.get("heldout_targets_never_passed_to_solver")
+                )
+            )
+        )
+        and float(
+            row.get("maximum_prefix_scaling_identity_relative_error", 0.0)
+        )
+        < 1e-6
+        and float(row.get("maximum_shapley_closure_relative_error", 0.0))
+        < 1e-8
+        for row in diagnostics
+    )
+    execution_complete = all(
+        (
+            len(failures) == 0,
+            len(diagnostics) == expected_unit_count,
+            method_record_count == expected_method_records,
+            objective_record_count == expected_objective_records,
+            trajectory_record_count == expected_trajectory_records,
+            dense_prefix_record_count == expected_dense_prefix_records,
+            value_transition_record_count == expected_value_transition_records,
+            digests_complete_and_distinct,
+            parameters_finite,
+            strict_prefix_consistent,
+            order_only_boundary,
+            transition_invariants,
+        )
+    )
+    return {
+        "status": (
+            "descriptive_complete" if execution_complete else "execution_incomplete"
+        ),
+        "scientific_pass_fail_applied": False,
+        "execution_complete": execution_complete,
+        "failure_count": len(failures),
+        "expected_unit_count": expected_unit_count,
+        "observed_unit_count": len(diagnostics),
+        "selector_ids": list(selector_ids),
+        "selector_count": len(selector_ids),
+        "expected_method_record_count": expected_method_records,
+        "observed_method_record_count": method_record_count,
+        "expected_joint_objective_record_count": expected_objective_records,
+        "observed_joint_objective_record_count": objective_record_count,
+        "expected_trajectory_record_count": expected_trajectory_records,
+        "observed_trajectory_record_count": trajectory_record_count,
+        "value_transition_audit": bool(value_transition_audit),
+        "evaluation_budgets": list(evaluation_budgets),
+        "value_transition_beta_regimes": list(value_transition_beta_regimes),
+        "expected_dense_prefix_record_count": expected_dense_prefix_records,
+        "observed_dense_prefix_record_count": dense_prefix_record_count,
+        "expected_value_transition_record_count": expected_value_transition_records,
+        "observed_value_transition_record_count": value_transition_record_count,
+        "qfit_seed_digests_complete_and_distinct": digests_complete_and_distinct,
+        "parameters_finite": parameters_finite,
+        "strict_mode_prefix_consistent": strict_prefix_consistent,
+        "order_only_boundary_verified": order_only_boundary,
+        "value_transition_invariants_verified": transition_invariants,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     _apply_mechanism_gate(args)
@@ -1016,6 +1347,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         hybrid_cutoffs=tuple(args.hybrid_cutoffs),
         near_tie_relative_tolerance=args.near_tie_relative_tolerance,
     )
+    joint_config = (
+        VPJointBudgetConfig(
+            budgets=tuple(args.budgets),
+            candidate_pool_size=args.candidate_pool_size,
+            selector_kinds=tuple(args.joint_selectors),
+            fit_modes=tuple(args.joint_fit_modes),
+            budget_weights=(
+                None
+                if args.budget_weights is None
+                else tuple(args.budget_weights)
+            ),
+            value_transition_audit=bool(args.joint_value_transition_audit),
+            evaluation_budgets=tuple(args.joint_eval_budgets),
+            value_transition_beta_regimes=tuple(
+                args.value_transition_beta_regimes
+            ),
+        )
+        if args.vp_joint_budget
+        else None
+    )
+    joint_selector_ids = (
+        tuple(
+            MASS_METHOD_ID
+            if selector_kind == MASS_METHOD_ID
+            else config.frozen_vp_method_id
+            for selector_kind in joint_config.selector_kinds
+        )
+        if joint_config is not None
+        else ()
+    )
 
     candidate_records: List[Dict] = []
     mass_refit_candidate_records: List[Dict] = []
@@ -1024,6 +1385,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     trajectory_records: List[Dict] = []
     support_overlap: List[Dict] = []
     method_records: List[Dict] = []
+    joint_budget_method_records: List[Dict] = []
+    joint_objective_records: List[Dict] = []
+    dense_prefix_tax_records: List[Dict] = []
+    value_transition_records: List[Dict] = []
     diagnostics: List[Dict] = []
     sample_metadata: List[Dict] = []
     failures: List[Dict] = []
@@ -1182,51 +1547,80 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             ),
                         )
                         _progress(f"{unit_prefix} starting selection audit")
-                        result = run_output_greedy_audit(
-                            problem,
-                            omp,
-                            config,
-                            progress=lambda message, prefix=unit_prefix: _progress(
-                                f"{prefix} {message}"
-                            ),
-                        )
+                        if joint_config is not None:
+                            result = run_vp_joint_budget_experiment(
+                                problem,
+                                omp,
+                                joint_config,
+                                progress=lambda message, prefix=unit_prefix: _progress(
+                                    f"{prefix} {message}"
+                                ),
+                            )
+                        else:
+                            result = run_output_greedy_audit(
+                                problem,
+                                omp,
+                                config,
+                                progress=lambda message, prefix=unit_prefix: _progress(
+                                    f"{prefix} {message}"
+                                ),
+                            )
                         provenance = {
                             "dataset_index": dataset_index,
                             "fit_seed": int(fit_seed),
                         }
-                        candidate_records.extend(
-                            {**row, **provenance}
-                            for row in result.candidate_records
-                        )
-                        mass_refit_candidate_records.extend(
-                            {**row, **provenance}
-                            for row in result.mass_refit_candidate_records
-                        )
-                        vp_candidate_records.extend(
-                            {**row, **provenance}
-                            for row in result.vp_candidate_records
-                        )
-                        selector_timing_records.extend(
-                            {**row, **provenance}
-                            for row in result.selector_timing_records
-                        )
+                        if joint_config is not None:
+                            joint_budget_method_records.extend(
+                                {**row, **provenance}
+                                for row in result.method_records
+                            )
+                            joint_objective_records.extend(
+                                {**row, **provenance}
+                                for row in result.joint_objective_records
+                            )
+                            dense_prefix_tax_records.extend(
+                                {**row, **provenance}
+                                for row in result.dense_prefix_tax_records
+                            )
+                            value_transition_records.extend(
+                                {**row, **provenance}
+                                for row in result.value_transition_records
+                            )
+                        else:
+                            candidate_records.extend(
+                                {**row, **provenance}
+                                for row in result.candidate_records
+                            )
+                            mass_refit_candidate_records.extend(
+                                {**row, **provenance}
+                                for row in result.mass_refit_candidate_records
+                            )
+                            vp_candidate_records.extend(
+                                {**row, **provenance}
+                                for row in result.vp_candidate_records
+                            )
+                            selector_timing_records.extend(
+                                {**row, **provenance}
+                                for row in result.selector_timing_records
+                            )
                         trajectory_records.extend(
                             {**row, **provenance}
                             for row in result.trajectory_records
                         )
-                        support_overlap.extend(
-                            {
-                                **row,
-                                **provenance,
-                                "qfit_digest": qfit_hash,
-                                "qfit_multiset_digest": qfit_multiset_hash,
-                            }
-                            for row in result.support_overlap
-                        )
-                        method_records.extend(
-                            {**row, **provenance}
-                            for row in result.method_records
-                        )
+                        if joint_config is None:
+                            support_overlap.extend(
+                                {
+                                    **row,
+                                    **provenance,
+                                    "qfit_digest": qfit_hash,
+                                    "qfit_multiset_digest": qfit_multiset_hash,
+                                }
+                                for row in result.support_overlap
+                            )
+                            method_records.extend(
+                                {**row, **provenance}
+                                for row in result.method_records
+                            )
                         diagnostics.append(
                             {**result.diagnostics, **provenance}
                         )
@@ -1245,6 +1639,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                     args.post_refit_mass_greedy
                                 ),
                                 "include_vp_routing": bool(args.vp_routing),
+                                "vp_joint_budget": bool(args.vp_joint_budget),
+                                "joint_fit_modes": list(args.joint_fit_modes),
+                                "budget_weights": (
+                                    list(joint_config.budget_weights)
+                                    if joint_config is not None
+                                    else None
+                                ),
                                 "hybrid_cutoffs": list(args.hybrid_cutoffs),
                                 "n_fit_queries": int(q_fit.shape[0]),
                                 "qfit_digest": qfit_hash,
@@ -1269,7 +1670,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 "fit_seed": int(fit_seed),
                                 "layer_id": layer_id,
                                 "kv_head_id": kv_head_id,
-                                "phase": "output_greedy_audit",
+                                "phase": (
+                                    "vp_joint_budget_audit"
+                                    if joint_config is not None
+                                    else "output_greedy_audit"
+                                ),
                                 "error": f"{type(exc).__name__}: {exc}",
                             }
                         )
@@ -1304,6 +1709,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         candidate_records,
         vp_candidate_records,
         selector_timing_records,
+    )
+    selector_joint_summary = build_selector_joint_summary(
+        joint_objective_records
+    )
+    parameter_sharing_summary = build_parameter_sharing_summary(
+        joint_objective_records
+    )
+    layer_budget_tax_summary = build_layer_budget_tax_summary(
+        joint_budget_method_records
     )
     gate_summary = _gate_summary(
         paired_summary,
@@ -1411,46 +1825,152 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         gate_summary["conclusion"] = "vp_routing_descriptive_no_gate"
     gate_summary["vp_routing_gate"] = vp_gate
 
-    _write_jsonl(output_dir / "candidate_records.jsonl", candidate_records)
-    _write_csv(output_dir / "candidate_records.csv", candidate_records)
-    _write_jsonl(
-        output_dir / "mass_refit_candidate_records.jsonl",
-        mass_refit_candidate_records,
-    )
-    _write_csv(
-        output_dir / "mass_refit_candidate_records.csv",
-        mass_refit_candidate_records,
-    )
-    _write_jsonl(
-        output_dir / "vp_candidate_records.jsonl", vp_candidate_records
-    )
-    _write_csv(output_dir / "vp_candidate_records.csv", vp_candidate_records)
-    _write_jsonl(
-        output_dir / "selector_timing_records.jsonl",
-        selector_timing_records,
-    )
-    _write_csv(
-        output_dir / "selector_timing_records.csv",
-        selector_timing_records,
-    )
+    vp_joint_budget_gate = None
+    if joint_config is not None:
+        expected_unit_count = (
+            len(articles)
+            * len(selected_layers)
+            * len(selected_heads)
+            * len(args.seeds)
+        )
+        vp_joint_budget_gate = _vp_joint_budget_execution_summary(
+            failures=failures,
+            diagnostics=diagnostics,
+            qfit_digest_registry=qfit_digest_registry,
+            seeds=args.seeds,
+            expected_unit_count=expected_unit_count,
+            method_record_count=len(joint_budget_method_records),
+            objective_record_count=len(joint_objective_records),
+            trajectory_record_count=len(trajectory_records),
+            budgets=joint_config.budgets,
+            fit_modes=joint_config.fit_modes,
+            selector_ids=joint_selector_ids,
+            dense_prefix_record_count=len(dense_prefix_tax_records),
+            value_transition_record_count=len(value_transition_records),
+            value_transition_audit=joint_config.value_transition_audit,
+            evaluation_budgets=joint_config.evaluation_budgets,
+            value_transition_beta_regimes=(
+                joint_config.value_transition_beta_regimes
+            ),
+        )
+        gate_summary = {
+            "experiment": (
+                "frozen_vp_multi_budget_joint_lsq"
+                if FROZEN_VP_SELECTOR_KIND in joint_config.selector_kinds
+                else "mass_omp_multi_budget_joint_lsq"
+            ),
+            "conclusion": vp_joint_budget_gate["status"],
+            "execution_complete": vp_joint_budget_gate["execution_complete"],
+            "scientific_pass_fail_applied": False,
+            "vp_joint_budget_gate": vp_joint_budget_gate,
+            "mechanism_gate": None,
+            "early_hybrid_gate": None,
+            "mass_selector_gap_gate": None,
+            "vp_routing_gate": None,
+        }
+    else:
+        gate_summary["vp_joint_budget_gate"] = None
+
+    if joint_config is None:
+        _write_jsonl(output_dir / "candidate_records.jsonl", candidate_records)
+        _write_csv(output_dir / "candidate_records.csv", candidate_records)
+        _write_jsonl(
+            output_dir / "mass_refit_candidate_records.jsonl",
+            mass_refit_candidate_records,
+        )
+        _write_csv(
+            output_dir / "mass_refit_candidate_records.csv",
+            mass_refit_candidate_records,
+        )
+        _write_jsonl(
+            output_dir / "vp_candidate_records.jsonl", vp_candidate_records
+        )
+        _write_csv(output_dir / "vp_candidate_records.csv", vp_candidate_records)
+        _write_jsonl(
+            output_dir / "selector_timing_records.jsonl",
+            selector_timing_records,
+        )
+        _write_csv(
+            output_dir / "selector_timing_records.csv",
+            selector_timing_records,
+        )
     _write_jsonl(output_dir / "trajectory_records.jsonl", trajectory_records)
     _write_csv(output_dir / "trajectory_records.csv", trajectory_records)
-    _write_jsonl(output_dir / "support_overlap.jsonl", support_overlap)
-    _write_csv(output_dir / "support_overlap.csv", support_overlap)
-    _write_jsonl(output_dir / "method_records.jsonl", method_records)
-    _write_csv(output_dir / "method_records.csv", method_records)
-    _write_jsonl(output_dir / "paired_summary.jsonl", paired_summary)
-    _write_csv(output_dir / "paired_summary.csv", paired_summary)
-    _write_jsonl(output_dir / "hybrid_summary.jsonl", hybrid_summary)
-    _write_csv(output_dir / "hybrid_summary.csv", hybrid_summary)
-    _write_jsonl(
-        output_dir / "selector_gap_summary.jsonl", selector_gap_summary
-    )
-    _write_csv(output_dir / "selector_gap_summary.csv", selector_gap_summary)
-    _write_jsonl(
-        output_dir / "vp_routing_summary.jsonl", vp_routing_summary
-    )
-    _write_csv(output_dir / "vp_routing_summary.csv", vp_routing_summary)
+    if joint_config is None:
+        _write_jsonl(output_dir / "support_overlap.jsonl", support_overlap)
+        _write_csv(output_dir / "support_overlap.csv", support_overlap)
+        _write_jsonl(output_dir / "method_records.jsonl", method_records)
+        _write_csv(output_dir / "method_records.csv", method_records)
+        _write_jsonl(output_dir / "paired_summary.jsonl", paired_summary)
+        _write_csv(output_dir / "paired_summary.csv", paired_summary)
+        _write_jsonl(output_dir / "hybrid_summary.jsonl", hybrid_summary)
+        _write_csv(output_dir / "hybrid_summary.csv", hybrid_summary)
+        _write_jsonl(
+            output_dir / "selector_gap_summary.jsonl", selector_gap_summary
+        )
+        _write_csv(output_dir / "selector_gap_summary.csv", selector_gap_summary)
+        _write_jsonl(
+            output_dir / "vp_routing_summary.jsonl", vp_routing_summary
+        )
+        _write_csv(output_dir / "vp_routing_summary.csv", vp_routing_summary)
+    else:
+        _write_jsonl(
+            output_dir / "joint_budget_method_records.jsonl",
+            joint_budget_method_records,
+        )
+        _write_csv(
+            output_dir / "joint_budget_method_records.csv",
+            joint_budget_method_records,
+        )
+        _write_jsonl(
+            output_dir / "joint_objective_records.jsonl",
+            joint_objective_records,
+        )
+        _write_csv(
+            output_dir / "joint_objective_records.csv",
+            joint_objective_records,
+        )
+        _write_jsonl(
+            output_dir / "selector_joint_summary.jsonl",
+            selector_joint_summary,
+        )
+        _write_csv(
+            output_dir / "selector_joint_summary.csv",
+            selector_joint_summary,
+        )
+        _write_jsonl(
+            output_dir / "parameter_sharing_summary.jsonl",
+            parameter_sharing_summary,
+        )
+        _write_csv(
+            output_dir / "parameter_sharing_summary.csv",
+            parameter_sharing_summary,
+        )
+        _write_jsonl(
+            output_dir / "layer_budget_tax_summary.jsonl",
+            layer_budget_tax_summary,
+        )
+        _write_csv(
+            output_dir / "layer_budget_tax_summary.csv",
+            layer_budget_tax_summary,
+        )
+        if joint_config.value_transition_audit:
+            _write_jsonl(
+                output_dir / "dense_prefix_tax_records.jsonl",
+                dense_prefix_tax_records,
+            )
+            _write_csv(
+                output_dir / "dense_prefix_tax_records.csv",
+                dense_prefix_tax_records,
+            )
+            _write_jsonl(
+                output_dir / "value_transition_records.jsonl",
+                value_transition_records,
+            )
+            _write_csv(
+                output_dir / "value_transition_records.csv",
+                value_transition_records,
+            )
     _write_jsonl(output_dir / "sample_metadata.jsonl", sample_metadata)
     _write_jsonl(output_dir / "diagnostics.jsonl", diagnostics)
     _write_jsonl(output_dir / "failures.jsonl", failures)
@@ -1514,24 +2034,79 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "budget_objective": "independent_checkpoint_refit",
         "git": _git_state(),
     }
+    if joint_config is not None:
+        run_config.update(
+            {
+                "experiment": (
+                    "frozen_vp_multi_budget_joint_lsq"
+                    if FROZEN_VP_SELECTOR_KIND in joint_config.selector_kinds
+                    else "mass_omp_multi_budget_joint_lsq"
+                ),
+                "method_ids": list(joint_selector_ids),
+                "selector_ids": list(joint_selector_ids),
+                "selector_kinds": list(joint_config.selector_kinds),
+                "fit_modes": list(joint_config.fit_modes),
+                "budgets": list(joint_config.budgets),
+                "normalized_budget_weights": list(
+                    joint_config.budget_weights
+                ),
+                "value_transition_audit": bool(
+                    joint_config.value_transition_audit
+                ),
+                "evaluation_budgets": list(joint_config.evaluation_budgets),
+                "value_transition_beta_regimes": list(
+                    joint_config.value_transition_beta_regimes
+                ),
+                "include_vp_routing": False,
+                "output_greedy_executed": False,
+                "rerouting_vp_executed": False,
+                "strict_elastic_fit_modes": [
+                    mode
+                    for mode in ("joint_shared_sum", "max_budget_anchor")
+                    if mode in joint_config.fit_modes
+                ],
+                "strict_elastic": "mode_dependent",
+                "multi_budget_loss": True,
+                "budget_objective": "weighted_budget_sum",
+                "beta_solver": "lstsq_clamp",
+                "value_solver": "stacked_or_independent_ordinary_lstsq",
+                "gradient_optimizer_used": False,
+                "nnls_iters": 0,
+            }
+        )
     (output_dir / "run_config.json").write_text(
         json.dumps(_json_safe(run_config), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     _validate_scalar_output_dir(output_dir)
-    _progress(
-        f"[done] method_records={len(method_records)} "
-        f"candidate_records={len(candidate_records)} "
-        f"mass_refit_candidate_records={len(mass_refit_candidate_records)} "
-        f"vp_candidate_records={len(vp_candidate_records)} "
-        f"selector_timing_records={len(selector_timing_records)} "
-        f"trajectory_records={len(trajectory_records)} "
-        f"hybrid_summary={len(hybrid_summary)} "
-        f"selector_gap_summary={len(selector_gap_summary)} "
-        f"vp_routing_summary={len(vp_routing_summary)} "
-        f"failures={len(failures)} "
-        f"conclusion={gate_summary['conclusion']}"
-    )
+    if joint_config is not None:
+        _progress(
+            f"[done] joint_budget_method_records="
+            f"{len(joint_budget_method_records)} "
+            f"joint_objective_records={len(joint_objective_records)} "
+            f"trajectory_records={len(trajectory_records)} "
+            f"selector_joint_summary={len(selector_joint_summary)} "
+            f"parameter_sharing_summary={len(parameter_sharing_summary)} "
+            f"layer_budget_tax_summary={len(layer_budget_tax_summary)} "
+            f"dense_prefix_tax_records={len(dense_prefix_tax_records)} "
+            f"value_transition_records={len(value_transition_records)} "
+            f"failures={len(failures)} "
+            f"conclusion={gate_summary['conclusion']}"
+        )
+    else:
+        _progress(
+            f"[done] method_records={len(method_records)} "
+            f"candidate_records={len(candidate_records)} "
+            f"mass_refit_candidate_records={len(mass_refit_candidate_records)} "
+            f"vp_candidate_records={len(vp_candidate_records)} "
+            f"selector_timing_records={len(selector_timing_records)} "
+            f"trajectory_records={len(trajectory_records)} "
+            f"hybrid_summary={len(hybrid_summary)} "
+            f"selector_gap_summary={len(selector_gap_summary)} "
+            f"vp_routing_summary={len(vp_routing_summary)} "
+            f"failures={len(failures)} "
+            f"conclusion={gate_summary['conclusion']}"
+        )
     return 0 if gate_summary["execution_complete"] else 1
 
 

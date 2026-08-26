@@ -183,6 +183,8 @@ def build_parser() -> argparse.ArgumentParser:
 def _select_layers(selector: str, global_layers: Sequence[int]) -> List[int]:
     if not global_layers:
         raise ValueError("model exposes no global-attention layers")
+    if selector == "all":
+        return list(global_layers)
     if selector == "representative1":
         return [global_layers[len(global_layers) // 2]]
     if selector == "representative4":

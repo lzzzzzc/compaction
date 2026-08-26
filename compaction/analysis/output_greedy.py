@@ -41,6 +41,7 @@ OutputGreedyProblem = DualBudgetProblem
 ProgressCallback = Callable[[str], None]
 
 MASS_METHOD_ID = "mass_omp"
+FROZEN_VP_SELECTOR_KIND = "frozen_vp"
 MASS_METHOD_NAME = "Mass-OMP"
 POST_REFIT_MASS_METHOD_NAME = "Post-Refit Mass-Greedy"
 FROZEN_VP_METHOD_NAME = "Frozen VP-Greedy"
@@ -176,6 +177,21 @@ class OutputGreedyResult:
     diagnostics: Dict
     orders: Dict[str, Tuple[int, ...]]
     states: Dict[Tuple[str, int], _SupportFit] = field(repr=False)
+
+
+@dataclass
+class MassFrozenVPOrderResult:
+    """Order-only result for multi-budget fitting experiments.
+
+    The public result deliberately contains no fitted beta/Value tensors and
+    no Output-Greedy or Rerouting-VP candidate audit.  It is therefore safe to
+    use when the downstream experiment must isolate parameter sharing while
+    keeping the two Key selectors unchanged.
+    """
+
+    orders: Dict[str, Tuple[int, ...]]
+    trajectory_records: List[Dict]
+    diagnostics: Dict
 
 
 def tensor_digest(tensor: torch.Tensor) -> str:
@@ -1811,6 +1827,189 @@ def _support_overlap_records(
     return rows
 
 
+def _validate_controlled_omp(omp: OMPCompaction) -> None:
+    """Reject OMP settings that would change the registered selector."""
+
+    required = {
+        "nnls_iters": 0,
+        "k_choice": 1,
+        "nnls_interval": 1,
+        "drop_key_beta_cutoff": None,
+        "progressive_schedule": None,
+        "use_abs_corr": False,
+        "normalize_exp_scores": False,
+    }
+    for field_name, expected in required.items():
+        if getattr(omp, field_name) != expected:
+            raise ValueError(
+                f"controlled audit requires omp.{field_name}={expected!r}"
+            )
+
+
+def select_mass_and_frozen_vp_orders(
+    problem: OutputGreedyProblem,
+    omp: OMPCompaction,
+    config: OutputGreedyConfig,
+    selector_kinds: Sequence[str] = (MASS_METHOD_ID, FROZEN_VP_SELECTOR_KIND),
+    progress: Optional[ProgressCallback] = None,
+) -> MassFrozenVPOrderResult:
+    """Generate selected canonical Mass-OMP/Frozen-VP orders.
+
+    This is the selector boundary used by the joint-budget experiment.  It
+    intentionally never calls Output-Greedy, Rerouting-VP, Hybrid, or
+    Post-Refit-Mass selection.  Candidate scoring follows the existing
+    Frozen-VP implementation exactly, including the shared first Key, Top-k
+    mass-correlation screen, frozen old beta during scoring, and one complete
+    beta/Value refit after the selected Key is appended.
+    """
+
+    selector_kinds = tuple(str(value) for value in selector_kinds)
+    supported_selector_kinds = {MASS_METHOD_ID, FROZEN_VP_SELECTOR_KIND}
+    if not selector_kinds or len(set(selector_kinds)) != len(selector_kinds):
+        raise ValueError("selector_kinds must be non-empty and unique")
+    unknown_selector_kinds = sorted(
+        set(selector_kinds) - supported_selector_kinds
+    )
+    if unknown_selector_kinds:
+        raise ValueError(
+            f"unknown joint-budget selector kinds: {unknown_selector_kinds}"
+        )
+
+    maximum_budget = config.budgets[-1]
+    if maximum_budget > problem.full_k.shape[0]:
+        raise ValueError("maximum budget exceeds the FullKV token count")
+    _validate_controlled_omp(omp)
+
+    dictionary, target_mass = _positive_dictionary(
+        problem.q_fit, problem.full_k, problem.attention_bias_fit
+    )
+    if progress is not None:
+        progress("selecting canonical Mass-OMP order (order-only)")
+    mass_order = tuple(
+        omp.get_full_selection_order(
+            problem.full_k.float(),
+            problem.q_fit.float(),
+            max_keys=maximum_budget,
+            attention_bias=problem.attention_bias_fit,
+        )
+    )
+    if len(mass_order) != maximum_budget or len(set(mass_order)) != maximum_budget:
+        raise RuntimeError("Mass-OMP did not return a unique full-length order")
+    continued_mass_order, mass_tail_records = _continue_mass_omp_order(
+        dictionary,
+        target_mass,
+        mass_order[:1],
+        maximum_budget,
+        omp,
+    )
+    if continued_mass_order != mass_order:
+        raise RuntimeError(
+            "Mass-OMP continuation from the canonical first Key did not "
+            "reproduce the canonical Mass-OMP order"
+        )
+
+    orders: Dict[str, Tuple[int, ...]] = {}
+    trajectories: List[Dict] = []
+    if MASS_METHOD_ID in selector_kinds:
+        orders[MASS_METHOD_ID] = mass_order
+        trajectories.extend(
+            [
+                _first_trajectory_record(
+                    MASS_METHOD_ID, mass_order[0], target_mass, cutoff=None
+                ),
+                *_decorate_mass_trajectory_records(
+                    MASS_METHOD_ID,
+                    mass_tail_records,
+                    cutoff=None,
+                    selection_rule="mass_omp",
+                ),
+            ]
+        )
+
+    frozen_order: Optional[Tuple[int, ...]] = None
+    frozen_candidates: List[Dict] = []
+    counters: Dict[str, int] = {}
+    if FROZEN_VP_SELECTOR_KIND in selector_kinds:
+        target_output = (
+            dictionary / target_mass.unsqueeze(1)
+        ) @ problem.full_v.float()
+        if progress is not None:
+            progress("selecting independent Frozen-VP order (order-only)")
+        frozen_order, frozen_candidates, counters = _vp_greedy_order(
+            dictionary,
+            target_mass,
+            target_output,
+            first_key=mass_order[0],
+            maximum_budget=maximum_budget,
+            omp=omp,
+            config=config,
+            variant="frozen",
+            progress=progress,
+        )
+        if (
+            len(frozen_order) != maximum_budget
+            or len(set(frozen_order)) != maximum_budget
+        ):
+            raise RuntimeError("Frozen-VP returned an invalid order")
+        if frozen_order[0] != mass_order[0]:
+            raise AssertionError(
+                "Mass-OMP and Frozen-VP must share their first Key"
+            )
+        orders[config.frozen_vp_method_id] = frozen_order
+        trajectories.extend(
+            _vp_trajectory_records(
+                config.frozen_vp_method_id,
+                mass_order[0],
+                frozen_order,
+                frozen_candidates,
+                target_mass,
+                maximum_budget,
+                variant="frozen",
+            )
+        )
+    common = {
+        "sample_id": problem.sample_id,
+        "layer_id": problem.layer_id,
+        "kv_head_id": problem.kv_head_id,
+        "qfit_digest": tensor_digest(problem.q_fit),
+        "qfit_multiset_digest": tensor_row_multiset_digest(problem.q_fit),
+    }
+    trajectories = [{**common, **row} for row in trajectories]
+    resolved_selector_ids = tuple(orders)
+    diagnostics = {
+        **common,
+        "maximum_budget": maximum_budget,
+        "candidate_pool_size": config.candidate_pool_size,
+        "selector_kinds": list(selector_kinds),
+        "selector_ids": list(resolved_selector_ids),
+        "selector_count": len(resolved_selector_ids),
+        "mass_method_id": MASS_METHOD_ID,
+        "frozen_vp_method_id": (
+            config.frozen_vp_method_id
+            if FROZEN_VP_SELECTOR_KIND in selector_kinds
+            else None
+        ),
+        "shared_first_key": int(mass_order[0]),
+        "mass_continuation_matches_canonical": True,
+        "mass_order_unique": True,
+        "frozen_vp_order_unique": (
+            True if frozen_order is not None else None
+        ),
+        "output_greedy_executed": False,
+        "rerouting_vp_executed": False,
+        "post_refit_mass_executed": False,
+        "hybrid_executed": False,
+        "trajectory_record_count": len(trajectories),
+        "frozen_candidate_evaluation_count_internal": len(frozen_candidates),
+        **{f"frozen_{key}": value for key, value in counters.items()},
+    }
+    return MassFrozenVPOrderResult(
+        orders=orders,
+        trajectory_records=trajectories,
+        diagnostics=diagnostics,
+    )
+
+
 def run_output_greedy_audit(
     problem: OutputGreedyProblem,
     omp: OMPCompaction,
@@ -1822,20 +2021,7 @@ def run_output_greedy_audit(
     maximum_budget = config.budgets[-1]
     if maximum_budget > problem.full_k.shape[0]:
         raise ValueError("maximum budget exceeds the FullKV token count")
-    required_omp = {
-        "nnls_iters": 0,
-        "k_choice": 1,
-        "nnls_interval": 1,
-        "drop_key_beta_cutoff": None,
-        "progressive_schedule": None,
-        "use_abs_corr": False,
-        "normalize_exp_scores": False,
-    }
-    for field_name, expected in required_omp.items():
-        if getattr(omp, field_name) != expected:
-            raise ValueError(
-                f"controlled audit requires omp.{field_name}={expected!r}"
-            )
+    _validate_controlled_omp(omp)
 
     dictionary, target_mass = _positive_dictionary(
         problem.q_fit, problem.full_k, problem.attention_bias_fit
@@ -3441,6 +3627,7 @@ def build_hybrid_summary(
 __all__ = [
     "FROZEN_VP_METHOD_NAME",
     "HYBRID_FULL_GAIN_MIN_RELATIVE",
+    "FROZEN_VP_SELECTOR_KIND",
     "MASS_METHOD_ID",
     "MASS_METHOD_NAME",
     "POST_REFIT_MASS_METHOD_NAME",
@@ -3449,12 +3636,14 @@ __all__ = [
     "OutputGreedyConfig",
     "OutputGreedyProblem",
     "OutputGreedyResult",
+    "MassFrozenVPOrderResult",
     "TestQueryGroup",
     "build_hybrid_summary",
     "build_mass_selector_gap_summary",
     "build_output_greedy_paired_summary",
     "build_vp_routing_summary",
     "run_output_greedy_audit",
+    "select_mass_and_frozen_vp_orders",
     "support_digest",
     "tensor_digest",
     "tensor_row_multiset_digest",

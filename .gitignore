@@ -8,3 +8,4 @@ data/longbenchv2_cache.jsonl
 *.out
 .agents/
 .idea_spark_runs/
+*.txt

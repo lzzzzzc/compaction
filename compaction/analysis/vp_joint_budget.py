@@ -37,6 +37,13 @@ from compaction.analysis.output_greedy import (
     tensor_digest,
     tensor_row_multiset_digest,
 )
+from compaction.analysis.value_projection import (
+    ProjectionOracle as _ProjectionOracle,
+    fit_frozen_prefix_extension,
+    matrix_svd_stats as _matrix_svd_stats,
+    nonnegative_penalty as _shared_nonnegative_penalty,
+    projection_oracle as _projection_oracle,
+)
 
 
 JOINT_FIT_MODES = (
@@ -196,20 +203,6 @@ class VPJointBudgetResult:
     caches: Dict[Tuple[str, str, int], JointBudgetCache] = field(repr=False)
 
 
-@dataclass
-class _ProjectionOracle:
-    """FP64 truncated-SVD least-squares state used only by the audit."""
-
-    value: torch.Tensor = field(repr=False)
-    loss_sse: float
-    numerical_rank: int
-    rank_cutoff: float
-    sigma_max: float
-    sigma_min_positive: float
-    condition_number: Optional[float]
-    full_column_rank: bool
-
-
 _TestTargetCache = Tuple[Tuple[torch.Tensor, ...], ...]
 
 
@@ -337,106 +330,15 @@ def _build_test_target_cache(problem: OutputGreedyProblem) -> _TestTargetCache:
     )
 
 
-def _projection_oracle(
-    design: torch.Tensor,
-    target: torch.Tensor,
-    epsilon: float,
-    rank_rtol: float = 1e-12,
-) -> _ProjectionOracle:
-    """Return a deterministic FP64 truncated-SVD least-squares oracle."""
-
-    matrix = design.detach().double()
-    target64 = target.detach().double()
-    if matrix.ndim != 2 or target64.ndim != 2:
-        raise ValueError("projection oracle expects rank-2 design and target")
-    if matrix.shape[0] != target64.shape[0] or matrix.shape[1] <= 0:
-        raise ValueError("projection oracle received incompatible or empty inputs")
-    if not bool(torch.isfinite(matrix).all().item()) or not bool(
-        torch.isfinite(target64).all().item()
-    ):
-        raise FloatingPointError("projection oracle received NaN or Inf")
-    left, singular_values, right = torch.linalg.svd(matrix, full_matrices=False)
-    sigma_max = float(singular_values[0].item())
-    cutoff = max(float(epsilon), sigma_max * float(rank_rtol))
-    keep = singular_values > cutoff
-    rank = int(keep.sum().item())
-    if rank == 0:
-        value = torch.zeros(
-            (matrix.shape[1], target64.shape[1]),
-            device=matrix.device,
-            dtype=torch.float64,
-        )
-        residual = target64
-        sigma_min = 0.0
-        condition = None
-    else:
-        kept_left = left[:, :rank]
-        kept_right = right[:rank, :]
-        retained = singular_values[:rank]
-        projected = kept_left.T @ target64
-        value = kept_right.T @ (projected / retained.unsqueeze(1))
-        residual = target64 - kept_left @ projected
-        sigma_min = float(retained[-1].item())
-        condition = sigma_max / sigma_min
-    loss = float(residual.square().sum().item())
-    if not math.isfinite(loss) or loss < 0.0 or not bool(
-        torch.isfinite(value).all().item()
-    ):
-        raise FloatingPointError("projection oracle returned an invalid solution")
-    return _ProjectionOracle(
-        value=value.detach().clone(),
-        loss_sse=loss,
-        numerical_rank=rank,
-        rank_cutoff=cutoff,
-        sigma_max=sigma_max,
-        sigma_min_positive=sigma_min,
-        condition_number=condition,
-        full_column_rank=rank == matrix.shape[1],
-    )
-
-
-def _matrix_svd_stats(
-    matrix: torch.Tensor,
-    epsilon: float,
-    rank_rtol: float = 1e-12,
-) -> Dict[str, object]:
-    matrix64 = matrix.detach().double()
-    singular_values = torch.linalg.svdvals(matrix64)
-    if singular_values.numel() == 0:
-        return {
-            "numerical_rank": 0,
-            "rank_cutoff": float(epsilon),
-            "sigma_max": 0.0,
-            "sigma_min_positive": 0.0,
-            "condition_number": None,
-            "full_column_rank": False,
-        }
-    sigma_max = float(singular_values[0].item())
-    cutoff = max(float(epsilon), sigma_max * float(rank_rtol))
-    rank = int((singular_values > cutoff).sum().item())
-    sigma_min = float(singular_values[rank - 1].item()) if rank else 0.0
-    return {
-        "numerical_rank": rank,
-        "rank_cutoff": cutoff,
-        "sigma_max": sigma_max,
-        "sigma_min_positive": sigma_min,
-        "condition_number": None if rank == 0 else sigma_max / sigma_min,
-        "full_column_rank": rank == matrix64.shape[1],
-    }
-
-
 def _nonnegative_penalty(
     frozen_loss: float,
     oracle_loss: float,
     epsilon: float,
 ) -> float:
-    penalty = float(frozen_loss) - float(oracle_loss)
-    tolerance = 1e-9 * max(abs(frozen_loss), abs(oracle_loss), epsilon)
-    if penalty < -tolerance:
-        raise RuntimeError(
-            "frozen-prefix loss is smaller than its free-Value projection oracle"
-        )
-    return max(0.0, penalty)
+    """Backward-compatible scalar wrapper around the shared projection helper."""
+
+    _, penalty, _ = _shared_nonnegative_penalty(frozen_loss, oracle_loss, epsilon)
+    return penalty
 
 
 def _fp32_solver_gap(
@@ -480,29 +382,20 @@ def _frozen_prefix_penalty(
 ) -> Tuple[float, float, _ProjectionOracle, torch.Tensor, torch.Tensor]:
     """Fit only suffix Values and compare with a free-Value projection oracle."""
 
-    prefix = prefix_design.detach().double()
-    frozen = frozen_prefix_value.detach().double()
-    target64 = target.detach().double()
-    prefix_prediction = prefix @ frozen
-    if suffix_design is None or suffix_design.shape[1] == 0:
-        full_design = prefix
-        suffix_value = torch.empty(
-            (0, target64.shape[1]), device=target64.device, dtype=torch.float64
-        )
-        prediction = prefix_prediction
-    else:
-        suffix = suffix_design.detach().double()
-        suffix_oracle = _projection_oracle(
-            suffix, target64 - prefix_prediction, epsilon
-        )
-        suffix_value = suffix_oracle.value
-        full_design = torch.cat((prefix, suffix), dim=1)
-        prediction = prefix_prediction + suffix @ suffix_value
-    frozen_loss = float((prediction - target64).square().sum().item())
-    full_oracle = _projection_oracle(full_design, target64, epsilon)
-    penalty = _nonnegative_penalty(frozen_loss, full_oracle.loss_sse, epsilon)
-    combined_value = torch.cat((frozen, suffix_value), dim=0)
-    return penalty, frozen_loss, full_oracle, suffix_value, combined_value
+    extension = fit_frozen_prefix_extension(
+        prefix_design,
+        suffix_design,
+        frozen_prefix_value,
+        target,
+        epsilon,
+    )
+    return (
+        extension.rewrite_tax_sse,
+        extension.frozen_loss_sse,
+        extension.full_oracle,
+        extension.suffix_value,
+        extension.combined_value,
+    )
 
 
 def _test_output_loss(

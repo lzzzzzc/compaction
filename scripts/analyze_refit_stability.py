@@ -1,5 +1,9 @@
 #!/usr/bin/env python
-"""Aggregate and classify OMP independent-refit stability pilot records."""
+"""Aggregate and classify three-scale OMP refit-stability pilot records.
+
+Only fixed-h=4 and dyadic routing/Value curves can create a candidate interval;
+the 256 anchor is descriptive accumulated drift rather than a transition rule.
+"""
 
 from __future__ import annotations
 
@@ -45,6 +49,38 @@ def _load_csv(path: Path) -> List[Dict[str, object]]:
         raise FileNotFoundError(f"missing required input: {path}")
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         return [dict(row) for row in csv.DictReader(handle)]
+
+
+def _value_metric_status(row: Mapping[str, object]) -> str:
+    """Read new status rows while keeping complete legacy outputs readable."""
+
+    explicit = str(row.get("value_metric_status", "")).strip()
+    if explicit:
+        return explicit
+    # Runs written before status rows existed are complete only when they
+    # actually carry a Value metric.  A sparse row without either is unknown,
+    # never silently treated as an oracle-resolved observation.
+    return (
+        "resolved"
+        if _optional_float(row.get("c_v_fit_relative_target")) is not None
+        else "unknown"
+    )
+
+
+def _unresolved_value_pair_count(value_rows: Sequence[Mapping[str, object]]) -> int:
+    return sum(
+        1
+        for row in value_rows
+        if _value_metric_status(row) == "numerically_unresolved"
+    )
+
+
+def _unresolved_failure_count(failures: Sequence[Mapping[str, object]]) -> int:
+    return sum(
+        1
+        for row in failures
+        if str(row.get("failure_code", "")).strip() == "numerically_unresolved"
+    )
 
 
 def _json_safe(value):
@@ -349,52 +385,64 @@ def _article_layer_key(unit_key: Tuple[object, ...]) -> Tuple[object, ...]:
 def _build_stability_curves(
     routing_rows: Sequence[Mapping[str, object]],
     value_rows: Sequence[Mapping[str, object]],
+    *,
+    include_value_metrics: bool = True,
 ) -> Tuple[List[Dict], Dict[int, Dict[Tuple[object, ...], Dict[int, Dict[str, float]]]]]:
     """Build head-median article/layer curves for model fitting and plots."""
 
+    routing_roles = {
+        "pair_is_local1": ("a_local1_fit", "a_local1_test", "d_beta_local1"),
+        "pair_is_fixed_h4": ("a_fixed_h4_fit", "a_fixed_h4_test", "d_beta_fixed_h4"),
+        "pair_is_dyadic": ("a_dyadic_fit", "a_dyadic_test", "d_beta_dyadic"),
+        "pair_is_anchor": ("a_anchor_fit", "a_anchor_test", "d_beta_anchor"),
+    }
+    value_roles = {
+        "pair_is_local1": ("v_local1_fit", "prefix_local1_fit", "v_local1_test_signed"),
+        "pair_is_fixed_h4": ("v_fixed_h4_fit", "prefix_fixed_h4_fit", "v_fixed_h4_test_signed"),
+        "pair_is_dyadic": ("v_dyadic_fit", "prefix_dyadic_fit", "v_dyadic_test_signed"),
+        "pair_is_anchor": ("v_anchor_fit", "prefix_anchor_fit", "v_anchor_test_signed"),
+    }
     head_values: Dict[Tuple[Tuple[object, ...], int], Dict[str, float]] = {}
     for row in routing_rows:
         key = _unit_key(row)
         budget = _integer(row["from_budget"])
         state = head_values.setdefault((key, budget), {})
         metric = _optional_float(row.get("d_a_relative_frobenius"))
-        if metric is not None:
-            state["s_a_fit"] = max(state.get("s_a_fit", -math.inf), metric)
-        if _boolean(row.get("pair_is_anchor")) and metric is not None:
-            state["a_max_fit"] = metric
-        if _boolean(row.get("pair_is_local")) and metric is not None:
-            state["a_local_fit"] = metric
         metric_test = _optional_float(row.get("d_a_test_relative_frobenius"))
-        if metric_test is not None:
-            state["s_a_test"] = max(state.get("s_a_test", -math.inf), metric_test)
-        if _boolean(row.get("pair_is_anchor")) and metric_test is not None:
-            state["a_max_test"] = metric_test
-        if _boolean(row.get("pair_is_local")) and metric_test is not None:
-            state["a_local_test"] = metric_test
+        metric_beta = _optional_float(row.get("d_beta_centered_rms"))
+        for role, (fit_name, test_name, beta_name) in routing_roles.items():
+            if not _boolean(row.get(role)):
+                continue
+            if metric is not None:
+                state[fit_name] = metric
+            if metric_test is not None:
+                state[test_name] = metric_test
+            if metric_beta is not None:
+                state[beta_name] = metric_beta
         state["boundary_transition_estimate"] = max(
             state.get("boundary_transition_estimate", 0.0),
             1.0 if _boolean(row.get("boundary_transition_estimate")) else 0.0,
         )
 
-    for row in value_rows:
-        key = _unit_key(row)
-        budget = _integer(row["from_budget"])
-        state = head_values.setdefault((key, budget), {})
-        c_v = _optional_float(row.get("c_v_fit_relative_target"))
-        c_prefix = _optional_float(row.get("c_prefix_fit_relative_target"))
-        c_v_test = _optional_float(row.get("c_v_test_signed_relative_target"))
-        if _boolean(row.get("pair_is_anchor")):
-            if c_v is not None:
-                state["v_max_fit"] = c_v
-            if c_prefix is not None:
-                state["prefix_max_fit"] = c_prefix
-            if c_v_test is not None:
-                state["v_max_test_signed"] = c_v_test
-        if _boolean(row.get("pair_is_local")):
-            if c_v is not None:
-                state["v_local_fit"] = c_v
-            if c_prefix is not None:
-                state["prefix_local_fit"] = c_prefix
+    if include_value_metrics:
+        for row in value_rows:
+            if _value_metric_status(row) != "resolved":
+                continue
+            key = _unit_key(row)
+            budget = _integer(row["from_budget"])
+            state = head_values.setdefault((key, budget), {})
+            c_v = _optional_float(row.get("c_v_fit_relative_target"))
+            c_prefix = _optional_float(row.get("c_prefix_fit_relative_target"))
+            c_v_test = _optional_float(row.get("c_v_test_signed_relative_target"))
+            for role, (value_name, prefix_name, test_name) in value_roles.items():
+                if not _boolean(row.get(role)):
+                    continue
+                if c_v is not None:
+                    state[value_name] = c_v
+                if c_prefix is not None:
+                    state[prefix_name] = c_prefix
+                if c_v_test is not None:
+                    state[test_name] = c_v_test
 
     grouped: Dict[Tuple[Tuple[object, ...], int], List[Dict[str, float]]] = defaultdict(list)
     for (key, budget), values in head_values.items():
@@ -404,10 +452,18 @@ def _build_stability_curves(
     seed_curves: Dict[int, Dict[Tuple[object, ...], Dict[int, Dict[str, float]]]] = defaultdict(dict)
     per_layer: Dict[int, Dict[Tuple[object, ...], Dict[int, Dict[str, float]]]] = defaultdict(dict)
     metric_names = (
-        "s_a_fit", "a_max_fit", "a_local_fit", "s_a_test", "a_max_test",
-        "a_local_test", "v_max_fit", "v_local_fit", "prefix_max_fit",
-        "prefix_local_fit", "v_max_test_signed", "boundary_transition_estimate",
+        "a_local1_fit", "a_fixed_h4_fit", "a_dyadic_fit", "a_anchor_fit",
+        "a_local1_test", "a_fixed_h4_test", "a_dyadic_test", "a_anchor_test",
+        "d_beta_local1", "d_beta_fixed_h4", "d_beta_dyadic", "d_beta_anchor",
+        "boundary_transition_estimate",
     )
+    if include_value_metrics:
+        metric_names += (
+            "v_local1_fit", "v_fixed_h4_fit", "v_dyadic_fit", "v_anchor_fit",
+            "prefix_local1_fit", "prefix_fixed_h4_fit", "prefix_dyadic_fit", "prefix_anchor_fit",
+            "v_local1_test_signed", "v_fixed_h4_test_signed", "v_dyadic_test_signed",
+            "v_anchor_test_signed",
+        )
     for (article_key, budget), values in sorted(grouped.items()):
         sample_id, dataset_index, fit_seed, layer_id = article_key
         summary: Dict[str, object] = {
@@ -517,6 +573,23 @@ def _interval_overlap(first: Mapping[str, object], second: Mapping[str, object])
     return max(first_low, second_low) <= min(first_high, second_high)
 
 
+def _interval_intersection(intervals: Sequence[Mapping[str, object]]) -> Optional[Tuple[float, float]]:
+    if not intervals:
+        return None
+    bounds = [
+        (
+            _optional_float(item.get("bootstrap_breakpoint_p05")),
+            _optional_float(item.get("bootstrap_breakpoint_p95")),
+        )
+        for item in intervals
+    ]
+    if any(low is None or high is None for low, high in bounds):
+        return None
+    low = max(float(item[0]) for item in bounds)
+    high = min(float(item[1]) for item in bounds)
+    return (low, high) if low <= high else None
+
+
 def _model_supported(model: Mapping[str, object], bootstrap: Mapping[str, object]) -> bool:
     support = bootstrap.get("bootstrap_support_fraction")
     return bool(model.get("supports_transition")) and support is not None and float(support) >= 0.5
@@ -525,18 +598,178 @@ def _model_supported(model: Mapping[str, object], bootstrap: Mapping[str, object
 def _boundary_fraction(
     routing_rows: Sequence[Mapping[str, object]],
     layer_id: int,
-    budget: Optional[int],
+    interval: Optional[Tuple[float, float]],
 ) -> Optional[float]:
-    if budget is None:
+    if interval is None:
         return None
+    low, high = interval
     values = [
         1.0 if _boolean(row.get("boundary_transition_estimate")) else 0.0
         for row in routing_rows
         if _integer(row["layer_id"]) == layer_id
-        and _integer(row["from_budget"]) == int(budget)
-        and _boolean(row.get("pair_is_anchor"))
+        and low <= _integer(row["from_budget"]) <= high
+        and (_boolean(row.get("pair_is_fixed_h4")) or _boolean(row.get("pair_is_dyadic")))
     ]
     return None if not values else sum(values) / len(values)
+
+
+def _filter_article_curves(
+    article_curves: Mapping[Tuple[object, ...], Mapping[int, float]],
+    predicate,
+) -> Dict[Tuple[object, ...], Dict[int, float]]:
+    return {
+        key: {budget: value for budget, value in curve.items() if predicate(int(budget))}
+        for key, curve in article_curves.items()
+        if any(predicate(int(budget)) for budget in curve)
+    }
+
+
+def _log_slope(curve: Mapping[int, float], predicate=lambda _budget: True) -> Tuple[Optional[float], int]:
+    budgets = sorted(
+        int(budget)
+        for budget, value in curve.items()
+        if predicate(int(budget)) and value is not None and math.isfinite(float(value))
+    )
+    if len(budgets) < 2:
+        return None, len(budgets)
+    try:
+        coefficients, _ = _least_squares(
+            [[1.0, math.log(float(budget))] for budget in budgets],
+            [float(curve[budget]) for budget in budgets],
+        )
+    except ValueError:
+        return None, len(budgets)
+    return float(coefficients[1]), len(budgets)
+
+
+def _bootstrap_late_slope(
+    article_curves: Mapping[Tuple[object, ...], Mapping[int, float]],
+    *,
+    samples: int,
+    seed: int,
+) -> Dict[str, object]:
+    article_keys = sorted(article_curves)
+    if len(article_keys) < 2:
+        return {
+            "late_slope_bootstrap_samples": samples,
+            "late_slope_bootstrap_article_count": len(article_keys),
+            "late_log_b_slope_bootstrap_p05": None,
+            "late_log_b_slope_bootstrap_p95": None,
+        }
+    generator = random.Random(seed)
+    slopes: List[float] = []
+    for _ in range(samples):
+        sampled = [article_keys[generator.randrange(len(article_keys))] for _ in article_keys]
+        budgets = sorted({budget for key in sampled for budget in article_curves[key] if budget >= 128})
+        aggregate = {
+            budget: _median(article_curves[key].get(budget) for key in sampled)
+            for budget in budgets
+        }
+        slope, _ = _log_slope(aggregate, lambda budget: budget >= 128)
+        if slope is not None:
+            slopes.append(slope)
+    return {
+        "late_slope_bootstrap_samples": samples,
+        "late_slope_bootstrap_article_count": len(article_keys),
+        "late_log_b_slope_bootstrap_p05": _quantile(slopes, 0.05),
+        "late_log_b_slope_bootstrap_p95": _quantile(slopes, 0.95),
+    }
+
+
+def _late_diagnostics(
+    article_curves: Mapping[Tuple[object, ...], Mapping[int, float]],
+    *,
+    bootstrap_samples: int,
+    bootstrap_seed: int,
+) -> Dict[str, object]:
+    aggregate = _aggregate_curve(article_curves)
+    early = [float(value) for budget, value in aggregate.items() if budget <= 32]
+    late = [float(value) for budget, value in aggregate.items() if budget >= 128]
+    early_magnitude = _median(abs(value) for value in early)
+    late_magnitude = _median(abs(value) for value in late)
+    late_slope, late_budget_count = _log_slope(aggregate, lambda budget: budget >= 128)
+    return {
+        "early_budget_count": len(early),
+        "late_budget_count": late_budget_count,
+        "early_magnitude_median": early_magnitude,
+        "late_median": _median(late),
+        "late_p90": _quantile(late, 0.90),
+        "late_magnitude_median": late_magnitude,
+        "early_to_late_magnitude_ratio": (
+            early_magnitude / max(late_magnitude, EPSILON)
+            if early_magnitude is not None and late_magnitude is not None
+            else None
+        ),
+        "late_log_b_slope": late_slope,
+        **_bootstrap_late_slope(
+            article_curves,
+            samples=bootstrap_samples,
+            seed=bootstrap_seed,
+        ),
+    }
+
+
+def _curve_transition_analysis(
+    raw_curves: Mapping[Tuple[object, ...], Mapping[int, Mapping[str, float]]],
+    *,
+    metric: str,
+    density_predicate,
+    bootstrap_samples: int,
+    bootstrap_seed: int,
+    infer_transition: bool = True,
+) -> Dict[str, object]:
+    article_curves = _metric_article_curves(raw_curves, metric)
+    if infer_transition:
+        model = fit_transition_model(_aggregate_curve(article_curves))
+        bootstrap = _bootstrap_transition(
+            article_curves,
+            samples=bootstrap_samples,
+            seed=bootstrap_seed,
+        )
+        density_curves = _filter_article_curves(article_curves, density_predicate)
+        density_model = fit_transition_model(_aggregate_curve(density_curves))
+        density_bootstrap = _bootstrap_transition(
+            density_curves,
+            samples=bootstrap_samples,
+            seed=bootstrap_seed + 100_003,
+        )
+    else:
+        model = {
+            "model_available": False,
+            "reason": "anchor_descriptive_only",
+            "breakpoint_budget": None,
+            "delta_bic": None,
+            "supports_transition": False,
+        }
+        bootstrap = {
+            "bootstrap_samples": 0,
+            "bootstrap_article_count": len(article_curves),
+            "bootstrap_support_fraction": None,
+            "bootstrap_breakpoint_p05": None,
+            "bootstrap_breakpoint_p50": None,
+            "bootstrap_breakpoint_p95": None,
+        }
+        density_model = dict(model)
+        density_bootstrap = dict(bootstrap)
+    primary_supported = _model_supported(model, bootstrap)
+    density_supported = _model_supported(density_model, density_bootstrap)
+    return {
+        "article_curves": article_curves,
+        "model": model,
+        "bootstrap": bootstrap,
+        "density_model": density_model,
+        "density_bootstrap": density_bootstrap,
+        "primary_supported": primary_supported,
+        "density_supported": density_supported,
+        "density_ci_overlap": _interval_overlap(bootstrap, density_bootstrap),
+        "density_passed": primary_supported and density_supported
+        and _interval_overlap(bootstrap, density_bootstrap),
+        "late": _late_diagnostics(
+            article_curves,
+            bootstrap_samples=bootstrap_samples,
+            bootstrap_seed=bootstrap_seed + 200_003,
+        ),
+    }
 
 
 def _pair_correlations(value_rows: Sequence[Mapping[str, object]]) -> List[Dict[str, object]]:
@@ -627,74 +860,275 @@ def _pair_correlations(value_rows: Sequence[Mapping[str, object]]) -> List[Dict[
     return output
 
 
+def _disabled_pair_correlation_rows(
+    *,
+    failure_count: int,
+    unresolved_value_pair_count: int,
+    unresolved_failure_count: int,
+) -> List[Dict[str, object]]:
+    """Emit an explicit availability row instead of selected-subset correlations."""
+
+    return [
+        {
+            "record_level": "analysis_availability",
+            "analysis_status": "disabled_incomplete_numeric",
+            "failure_count": failure_count,
+            "unresolved_value_pair_count": unresolved_value_pair_count,
+            "unresolved_failure_count": unresolved_failure_count,
+        }
+    ]
+
+
 def _analyze_layers(
     per_layer: Mapping[int, Mapping[Tuple[object, ...], Mapping[int, Mapping[str, float]]]],
     routing_rows: Sequence[Mapping[str, object]],
     *,
     bootstrap_samples: int,
     bootstrap_seed: int,
+    routing_only: bool = False,
 ) -> List[Dict[str, object]]:
     output: List[Dict[str, object]] = []
     for layer_id, raw_curves in sorted(per_layer.items()):
-        a_curves = _metric_article_curves(raw_curves, "a_max_fit")
-        v_curves = _metric_article_curves(raw_curves, "v_max_fit")
-        a_model = fit_transition_model(_aggregate_curve(a_curves))
-        v_model = fit_transition_model(_aggregate_curve(v_curves))
-        a_bootstrap = _bootstrap_transition(
-            a_curves, samples=bootstrap_samples, seed=bootstrap_seed + layer_id * 17 + 1
+        fixed_density = lambda budget: 4 <= budget <= 252 and budget % 4 == 0
+        dyadic_density = lambda budget: 4 <= budget <= 128 and budget % 4 == 0
+        if routing_only:
+            # Numerical incompleteness makes every C_V-derived curve a
+            # selected subset of pairs.  Keep routing evidence visible, but
+            # never turn it into a substitute joint transition claim.
+            routing_specifications = (
+                ("a_fixed_h4", "a_fixed_h4_fit", fixed_density, True),
+                ("a_dyadic", "a_dyadic_fit", dyadic_density, True),
+                ("a_anchor", "a_anchor_fit", lambda _budget: False, False),
+            )
+            analyses = {
+                name: _curve_transition_analysis(
+                    raw_curves,
+                    metric=metric,
+                    density_predicate=predicate,
+                    bootstrap_samples=bootstrap_samples,
+                    bootstrap_seed=bootstrap_seed + layer_id * 1009 + position * 37,
+                    infer_transition=infer_transition,
+                )
+                for position, (name, metric, predicate, infer_transition) in enumerate(
+                    routing_specifications, start=1
+                )
+            }
+            primary = [analyses["a_fixed_h4"], analyses["a_dyadic"]]
+            primary_supported = all(bool(item["primary_supported"]) for item in primary)
+            primary_intersection = _interval_intersection(
+                [item["bootstrap"] for item in primary]
+            )
+            density_passed = all(bool(item["density_passed"]) for item in primary)
+            model_available = all(bool(item["model"].get("model_available")) for item in primary)
+            signals = [bool(item["model"].get("supports_transition")) for item in primary]
+            if primary_supported and primary_intersection is not None and density_passed:
+                routing_status = "routing_change_point_evidence"
+            elif not model_available:
+                routing_status = "routing_model_unavailable"
+            elif not any(signals):
+                routing_status = "routing_no_detected_change_point"
+            else:
+                routing_status = "routing_scale_dependent_or_mixed"
+            row: Dict[str, object] = {
+                "layer_id": layer_id,
+                "transition_status": "incomplete_numeric",
+                "candidate_b0_interval": None,
+                "candidate_b0_interval_low": None,
+                "candidate_b0_interval_high": None,
+                "routing_descriptive_only": True,
+                "routing_descriptive_status": routing_status,
+                "routing_fixed_dyadic_primary_ci_intersection": primary_intersection is not None,
+                "routing_density_sensitivity_failed": bool(
+                    primary_supported and primary_intersection is not None and not density_passed
+                ),
+                "four_curve_primary_ci_intersection": None,
+                "density_sensitivity_failed": None,
+                "boundary_fraction_in_candidate_interval": None,
+                "fixed_h4_joint_primary_support": None,
+                "dyadic_joint_primary_support": None,
+            }
+            for name, analysis in analyses.items():
+                row[f"article_curve_count_{name}"] = len(analysis["article_curves"])
+                row.update({f"{name}_{key}": value for key, value in analysis["model"].items()})
+                row.update({f"{name}_{key}": value for key, value in analysis["bootstrap"].items()})
+                row.update(
+                    {
+                        f"{name}_density_{key}": value
+                        for key, value in analysis["density_model"].items()
+                    }
+                )
+                row.update(
+                    {
+                        f"{name}_density_{key}": value
+                        for key, value in analysis["density_bootstrap"].items()
+                    }
+                )
+                row[f"{name}_density_ci_overlap"] = analysis["density_ci_overlap"]
+                row[f"{name}_density_passed"] = analysis["density_passed"]
+                row.update({f"{name}_{key}": value for key, value in analysis["late"].items()})
+            output.append(row)
+            continue
+
+        specifications = (
+            ("a_fixed_h4", "a_fixed_h4_fit", fixed_density, True),
+            ("v_fixed_h4", "v_fixed_h4_fit", fixed_density, True),
+            ("a_dyadic", "a_dyadic_fit", dyadic_density, True),
+            ("v_dyadic", "v_dyadic_fit", dyadic_density, True),
+            # Anchor curves remain outputs for accumulated-drift description;
+            # they are intentionally excluded from candidate_b0 inference.
+            ("a_anchor", "a_anchor_fit", lambda _budget: False, False),
+            ("v_anchor", "v_anchor_fit", lambda _budget: False, False),
         )
-        v_bootstrap = _bootstrap_transition(
-            v_curves, samples=bootstrap_samples, seed=bootstrap_seed + layer_id * 17 + 2
+        analyses = {
+            name: _curve_transition_analysis(
+                raw_curves,
+                metric=metric,
+                density_predicate=predicate,
+                bootstrap_samples=bootstrap_samples,
+                bootstrap_seed=bootstrap_seed + layer_id * 1009 + position * 37,
+                infer_transition=infer_transition,
+            )
+            for position, (name, metric, predicate, infer_transition) in enumerate(
+                specifications, start=1
+            )
+        }
+        primary_names = ("a_fixed_h4", "v_fixed_h4", "a_dyadic", "v_dyadic")
+        primary = [analyses[name] for name in primary_names]
+        primary_supported = all(bool(item["primary_supported"]) for item in primary)
+        primary_intersection = _interval_intersection(
+            [item["bootstrap"] for item in primary]
         )
-        a_supported = _model_supported(a_model, a_bootstrap)
-        v_supported = _model_supported(v_model, v_bootstrap)
-        ci_overlap = _interval_overlap(a_bootstrap, v_bootstrap)
-        a_b0 = _optional_float(a_model.get("breakpoint_budget"))
-        v_b0 = _optional_float(v_model.get("breakpoint_budget"))
-        a_signal = bool(a_model.get("supports_transition"))
-        v_signal = bool(v_model.get("supports_transition"))
-        if a_supported and v_supported and ci_overlap:
+        density_passed = all(bool(item["density_passed"]) for item in primary)
+        primary_model_available = all(
+            bool(item["model"].get("model_available")) for item in primary
+        )
+        primary_signals = [bool(item["model"].get("supports_transition")) for item in primary]
+
+        fixed_joint = (
+            bool(analyses["a_fixed_h4"]["primary_supported"])
+            and bool(analyses["v_fixed_h4"]["primary_supported"])
+            and _interval_overlap(
+                analyses["a_fixed_h4"]["bootstrap"],
+                analyses["v_fixed_h4"]["bootstrap"],
+            )
+        )
+        dyadic_joint = (
+            bool(analyses["a_dyadic"]["primary_supported"])
+            and bool(analyses["v_dyadic"]["primary_supported"])
+            and _interval_overlap(
+                analyses["a_dyadic"]["bootstrap"],
+                analyses["v_dyadic"]["bootstrap"],
+            )
+        )
+        density_sensitivity_failed = bool(
+            primary_supported and primary_intersection is not None and not density_passed
+        )
+        if primary_supported and primary_intersection is not None and density_passed:
             status = "joint_transition_candidate"
-            candidate_b0 = max(int(a_b0), int(v_b0))
-        elif a_supported and not v_supported and not v_signal:
-            status = "routing_only_transition"
-            candidate_b0 = int(a_b0) if a_b0 is not None else None
-        elif v_supported and not a_supported and not a_signal:
-            status = "value_only_transition"
-            candidate_b0 = int(v_b0) if v_b0 is not None else None
-        elif not bool(a_model.get("model_available")) or not bool(v_model.get("model_available")):
+        elif density_sensitivity_failed:
             status = "heterogeneous_or_unresolved"
-            candidate_b0 = None
-        elif not a_signal and not v_signal:
-            status = "continuous_stability"
-            candidate_b0 = None
+        elif not primary_model_available:
+            status = "heterogeneous_or_unresolved"
+        elif not any(primary_signals):
+            # Absence of a fitted breakpoint is deliberately not labelled
+            # stability; late magnitude/slope diagnostics below remain visible.
+            status = "no_detected_transition"
+        elif fixed_joint != dyadic_joint:
+            status = "scale_dependent_stabilization"
         else:
             status = "heterogeneous_or_unresolved"
-            candidate_b0 = None
-        boundary_fraction = _boundary_fraction(routing_rows, layer_id, candidate_b0)
+
+        boundary_fraction = _boundary_fraction(routing_rows, layer_id, primary_intersection)
         if (
-            status
-            in {"joint_transition_candidate", "routing_only_transition", "value_only_transition"}
+            status == "joint_transition_candidate"
             and boundary_fraction is not None
             and boundary_fraction > 0.5
         ):
             status = "boundary_dominated"
-        output.append(
-            {
-                "layer_id": layer_id,
-                "article_curve_count_a_max": len(a_curves),
-                "article_curve_count_v_max": len(v_curves),
-                "transition_status": status,
-                "candidate_b0": candidate_b0,
-                "a_v_bootstrap_ci_overlap": ci_overlap,
-                "boundary_fraction_at_candidate_b0": boundary_fraction,
-                **{f"a_max_{key}": value for key, value in a_model.items()},
-                **{f"a_max_{key}": value for key, value in a_bootstrap.items()},
-                **{f"v_max_{key}": value for key, value in v_model.items()},
-                **{f"v_max_{key}": value for key, value in v_bootstrap.items()},
-            }
+        candidate_interval = (
+            list(primary_intersection)
+            if status in {"joint_transition_candidate", "boundary_dominated"}
+            and primary_intersection is not None
+            else None
         )
+        row: Dict[str, object] = {
+            "layer_id": layer_id,
+            "transition_status": status,
+            "candidate_b0_interval": candidate_interval,
+            "candidate_b0_interval_low": (
+                primary_intersection[0] if candidate_interval is not None else None
+            ),
+            "candidate_b0_interval_high": (
+                primary_intersection[1] if candidate_interval is not None else None
+            ),
+            "four_curve_primary_ci_intersection": primary_intersection is not None,
+            "density_sensitivity_failed": density_sensitivity_failed,
+            "boundary_fraction_in_candidate_interval": boundary_fraction,
+            "fixed_h4_joint_primary_support": fixed_joint,
+            "dyadic_joint_primary_support": dyadic_joint,
+        }
+        for name, analysis in analyses.items():
+            row[f"article_curve_count_{name}"] = len(analysis["article_curves"])
+            row.update({f"{name}_{key}": value for key, value in analysis["model"].items()})
+            row.update({f"{name}_{key}": value for key, value in analysis["bootstrap"].items()})
+            row.update(
+                {
+                    f"{name}_density_{key}": value
+                    for key, value in analysis["density_model"].items()
+                }
+            )
+            row.update(
+                {
+                    f"{name}_density_{key}": value
+                    for key, value in analysis["density_bootstrap"].items()
+                }
+            )
+            row[f"{name}_density_ci_overlap"] = analysis["density_ci_overlap"]
+            row[f"{name}_density_passed"] = analysis["density_passed"]
+            row.update({f"{name}_{key}": value for key, value in analysis["late"].items()})
+        output.append(row)
     return output
+
+
+def _apply_run_completeness(
+    summaries: Sequence[Dict[str, object]],
+    *,
+    failure_count: int,
+    unresolved_value_pair_count: int = 0,
+) -> str:
+    """Apply the run-level numerical-completeness gate to layer diagnostics."""
+
+    statuses = [str(row["transition_status"]) for row in summaries]
+    numerically_incomplete = bool(failure_count or unresolved_value_pair_count)
+    if numerically_incomplete:
+        overall = "incomplete_numeric"
+    elif "joint_transition_candidate" in statuses:
+        overall = "joint_transition_candidate"
+    elif "boundary_dominated" in statuses:
+        overall = "boundary_dominated"
+    elif "scale_dependent_stabilization" in statuses:
+        overall = "scale_dependent_stabilization"
+    elif statuses and all(status == "no_detected_transition" for status in statuses):
+        overall = "no_detected_transition"
+    else:
+        overall = "heterogeneous_or_unresolved"
+    for summary in summaries:
+        if numerically_incomplete:
+            # Preserve successful-unit curves/models as descriptive evidence,
+            # but never leave a candidate interval looking like a formal result
+            # when a preset unit has a numerical failure.
+            if not bool(summary.get("routing_descriptive_only")):
+                summary["descriptive_transition_status"] = summary["transition_status"]
+                summary["descriptive_candidate_b0_interval"] = summary.get(
+                    "candidate_b0_interval"
+                )
+            summary["transition_status"] = "incomplete_numeric"
+            summary["candidate_b0_interval"] = None
+            summary["candidate_b0_interval_low"] = None
+            summary["candidate_b0_interval_high"] = None
+        summary["formal_transition_status"] = summary["transition_status"]
+        summary["formal_transition_eligible"] = not numerically_incomplete
+    return overall
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -724,26 +1158,52 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     routing_rows = _load_csv(run_dir / "routing_stability_records.csv")
     value_rows = _load_csv(run_dir / "value_compatibility_records.csv")
     _load_csv(run_dir / "budget_records.csv")  # Explicitly require the residual guardrail input.
-    curves, per_layer = _build_stability_curves(routing_rows, value_rows)
+    failure_path = run_dir / "failures.csv"
+    failures = _load_csv(failure_path) if failure_path.is_file() else []
+    configured_failure_count = _optional_float(config.get("failure_count"))
+    failure_count = max(
+        len(failures),
+        int(configured_failure_count) if configured_failure_count is not None else 0,
+    )
+    unresolved_value_pair_count = _unresolved_value_pair_count(value_rows)
+    unresolved_failure_count = _unresolved_failure_count(failures)
+    numerically_incomplete = bool(
+        failure_count or unresolved_value_pair_count or unresolved_failure_count
+    )
+    value_metric_aggregation_enabled = not numerically_incomplete
+    curves, per_layer = _build_stability_curves(
+        routing_rows,
+        value_rows,
+        include_value_metrics=value_metric_aggregation_enabled,
+    )
     summaries = _analyze_layers(
         per_layer,
         routing_rows,
         bootstrap_samples=args.bootstrap_samples,
         bootstrap_seed=args.bootstrap_seed,
+        routing_only=numerically_incomplete,
     )
-    correlations = _pair_correlations(value_rows)
+    if value_metric_aggregation_enabled:
+        correlations = _pair_correlations(value_rows)
+        pair_correlation_status = "enabled"
+    else:
+        correlations = _disabled_pair_correlation_rows(
+            failure_count=failure_count,
+            unresolved_value_pair_count=unresolved_value_pair_count,
+            unresolved_failure_count=unresolved_failure_count,
+        )
+        pair_correlation_status = "disabled_incomplete_numeric"
     _write_csv(output_dir / "stability_curves.csv", curves)
     _write_csv(output_dir / "transition_model_summary.csv", summaries)
     _write_csv(output_dir / "pair_correlation_summary.csv", correlations)
-    statuses = [str(row["transition_status"]) for row in summaries]
-    if "joint_transition_candidate" in statuses:
-        overall = "joint_transition_candidate_present"
-    elif "boundary_dominated" in statuses:
-        overall = "boundary_dominated"
-    elif statuses and all(status == "continuous_stability" for status in statuses):
-        overall = "continuous_stability"
-    else:
-        overall = "heterogeneous_or_unresolved"
+    overall = _apply_run_completeness(
+        summaries,
+        failure_count=failure_count,
+        unresolved_value_pair_count=unresolved_value_pair_count,
+    )
+    # The CSV was already written above so it must include the formal status as
+    # well; rewrite after the run-level numerical-completeness gate is known.
+    _write_csv(output_dir / "transition_model_summary.csv", summaries)
     decision = {
         "experiment": "omp_independent_refit_transition_stability",
         "claim_boundary": (
@@ -754,11 +1214,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "bootstrap_samples": args.bootstrap_samples,
         "bootstrap_seed": args.bootstrap_seed,
         "overall_transition_status": overall,
+        "failure_count": failure_count,
+        "unresolved_value_pair_count": unresolved_value_pair_count,
+        "unresolved_failure_count": unresolved_failure_count,
+        "numerically_incomplete": numerically_incomplete,
+        "routing_descriptive_only": numerically_incomplete,
+        "value_metric_aggregation_enabled": value_metric_aggregation_enabled,
+        "pair_correlation_status": pair_correlation_status,
+        "formal_transition_eligible": not numerically_incomplete,
+        "failure_file": "failures.csv" if failure_path.is_file() else None,
         "layer_summaries": summaries,
         "pair_correlation_file": "pair_correlation_summary.csv",
         "next_step_if_joint_candidate": (
             "Run fixed-support permutation, solver, and independent article/seed "
-            "confirmation before interpreting candidate_b0 as a paper result."
+            "confirmation before interpreting candidate_b0_interval as a paper result."
         ),
     }
     (output_dir / "transition_decision.json").write_text(

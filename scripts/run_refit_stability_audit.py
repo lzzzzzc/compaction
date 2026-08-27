@@ -18,7 +18,9 @@ import torch
 from compaction.algorithms.omp import OMPCompaction
 from compaction.analysis.multi_budget_kv import MultiBudgetProblem, TestQueryGroup
 from compaction.analysis.refit_stability import (
+    DEFAULT_REFIT_STABILITY_BUDGETS,
     RefitStabilityConfig,
+    RefitStabilityNumericalError,
     run_refit_stability_audit,
 )
 from scripts.run_multi_budget_kv import (
@@ -41,11 +43,52 @@ from scripts.run_multi_budget_kv import (
 )
 
 
-DEFAULT_BUDGETS = tuple(range(2, 33))
+DEFAULT_BUDGETS = DEFAULT_REFIT_STABILITY_BUDGETS
 
 
 def _progress(message: str) -> None:
     print(message, flush=True)
+
+
+def _append_audit_result(
+    result,
+    *,
+    context: Dict,
+    layer_id: int,
+    kv_head_id: int,
+    budget_records: List[Dict],
+    routing_records: List[Dict],
+    value_records: List[Dict],
+    diagnostics: List[Dict],
+    failures: List[Dict],
+) -> int:
+    """Persist one completed audit and return unresolved Value-pair count.
+
+    ``numerically_unresolved`` is deliberately a pair-level event, not an
+    exception that erases the routing records already computed for the unit.
+    The failure log remains the authoritative run-completeness gate consumed
+    by the analysis script.
+    """
+
+    budget_records.extend({**row, **context} for row in result.budget_records)
+    routing_records.extend({**row, **context} for row in result.routing_records)
+    value_records.extend({**row, **context} for row in result.value_records)
+    diagnostics.append({**result.diagnostics, **context, "layer_id": layer_id, "kv_head_id": kv_head_id})
+    numerical_failures = list(result.numerical_failures)
+    for numerical_failure in numerical_failures:
+        failure = {
+            **context,
+            "layer_id": layer_id,
+            "kv_head_id": kv_head_id,
+            "phase": "refit_stability_value_pair",
+            "error": str(numerical_failure.get("error", "numerically unresolved Value pair")),
+            **_json_safe(numerical_failure),
+        }
+        # The audit currently exposes only this recoverable class.  Preserve
+        # an explicit marker here instead of relying on an exception string.
+        failure["phase"] = "refit_stability_value_pair"
+        failures.append(failure)
+    return len(numerical_failures)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -183,6 +226,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     diagnostics: List[Dict] = []
     sample_metadata: List[Dict] = []
     failures: List[Dict] = []
+    fully_resolved_layer_heads = 0
+    numerically_incomplete_layer_heads = 0
+    numerically_unresolved_pair_count = 0
     _progress(
         f"[setup] ready: articles={len(articles)} seeds={list(args.seeds)} "
         f"layers={selected_layers} kv_heads={selected_heads}"
@@ -308,10 +354,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             progress=lambda message, prefix=unit_prefix: _progress(f"{prefix} {message}"),
                         )
                         context = _row_context(article_id, dataset_index, fit_seed)
-                        budget_records.extend({**row, **context} for row in result.budget_records)
-                        routing_records.extend({**row, **context} for row in result.routing_records)
-                        value_records.extend({**row, **context} for row in result.value_records)
-                        diagnostics.append({**result.diagnostics, **context, "layer_id": layer_id, "kv_head_id": kv_head_id})
+                        unresolved_pairs = _append_audit_result(
+                            result,
+                            context=context,
+                            layer_id=layer_id,
+                            kv_head_id=kv_head_id,
+                            budget_records=budget_records,
+                            routing_records=routing_records,
+                            value_records=value_records,
+                            diagnostics=diagnostics,
+                            failures=failures,
+                        )
+                        numerically_unresolved_pair_count += unresolved_pairs
+                        if unresolved_pairs:
+                            numerically_incomplete_layer_heads += 1
+                            _progress(
+                                f"{unit_prefix} completed routing audit with {unresolved_pairs} "
+                                "numerically unresolved Value pairs; formal joint result is incomplete_numeric"
+                            )
+                        else:
+                            fully_resolved_layer_heads += 1
                         sample_metadata.append(
                             {
                                 **context,
@@ -328,15 +390,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     except Exception as exc:
                         error = f"{type(exc).__name__}: {exc}"
                         _progress(f"{unit_prefix} FAILED refit_stability: {error}")
-                        failures.append(
-                            {
-                                **_row_context(article_id, dataset_index, fit_seed),
-                                "layer_id": layer_id,
-                                "kv_head_id": kv_head_id,
-                                "phase": "refit_stability",
-                                "error": error,
-                            }
-                        )
+                        failure = {
+                            **_row_context(article_id, dataset_index, fit_seed),
+                            "layer_id": layer_id,
+                            "kv_head_id": kv_head_id,
+                            "phase": "refit_stability",
+                            "error": error,
+                        }
+                        if isinstance(exc, RefitStabilityNumericalError):
+                            # Preserve the exact numerical-rank counterexample
+                            # in scalar/text failure logs.  It is evidence for
+                            # incomplete_numeric, not a value to clamp away.
+                            failure.update(_json_safe(exc.details))
+                        failures.append(failure)
 
     outputs = {
         "budget_records": budget_records,
@@ -356,6 +422,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "global-optimality, QA, PPL, or compressed-decode claim."
         ),
         "arguments": vars(args),
+        "refit_stability_config": {
+            "budgets": list(config.budgets),
+            "epsilon": config.epsilon,
+            "clamp_tolerance": config.clamp_tolerance,
+            "modeling_rank_rtol_diagnostic_only": config.modeling_rank_rtol,
+            "oracle_dominance_rtol": config.oracle_dominance_rtol,
+            "projection_numerical_rank_rule": "eps_fp64*max(n,b)*sigma_max",
+        },
         "device": device,
         "selected_layers": selected_layers,
         "selected_kv_heads": selected_heads,
@@ -363,6 +437,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "sliding_layers": sorted(sliding_layers),
         "sliding_window": sliding_window,
         "successful_layer_heads": len(sample_metadata),
+        "routing_complete_layer_heads": len(sample_metadata),
+        "fully_resolved_layer_heads": fully_resolved_layer_heads,
+        "numerically_incomplete_layer_heads": numerically_incomplete_layer_heads,
+        "numerically_unresolved_pair_count": numerically_unresolved_pair_count,
         "failure_count": len(failures),
         "budget_record_count": len(budget_records),
         "routing_record_count": len(routing_records),
@@ -375,7 +453,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         encoding="utf-8",
     )
     _progress(
-        f"Completed {len(sample_metadata)} layer/head audits with {len(failures)} failures. "
+        f"Completed {len(sample_metadata)} routing-complete layer/head audits "
+        f"({fully_resolved_layer_heads} fully resolved; {numerically_incomplete_layer_heads} "
+        f"numerically incomplete) with {len(failures)} failure events. "
         f"Outputs: {output_dir}"
     )
     return 0 if sample_metadata else 1

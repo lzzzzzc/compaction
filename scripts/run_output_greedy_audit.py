@@ -42,6 +42,7 @@ from compaction.analysis.vp_joint_budget import (
     VALUE_TRANSITION_BETA_REGIMES,
     VPJointBudgetConfig,
     build_layer_budget_tax_summary,
+    build_pairwise_value_tax_summary,
     build_parameter_sharing_summary,
     build_selector_joint_summary,
     run_vp_joint_budget_experiment,
@@ -113,6 +114,10 @@ OUTPUT_FILES = {
     "dense_prefix_tax_records.jsonl",
     "value_transition_records.csv",
     "value_transition_records.jsonl",
+    "pairwise_value_tax_records.csv",
+    "pairwise_value_tax_records.jsonl",
+    "pairwise_value_tax_summary.csv",
+    "pairwise_value_tax_summary.jsonl",
     "sample_metadata.jsonl",
     "diagnostics.jsonl",
     "gate_summary.json",
@@ -242,6 +247,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--pairwise-value-tax-audit",
+        action="store_true",
+        help=(
+            "Run the Q-fit-only 32..512 pairwise fixed-routing shared-prefix "
+            "Value-tax and parallel-sum geometry audit."
+        ),
+    )
+    parser.add_argument(
         "--joint-eval-budgets",
         type=_comma_ints,
         default=(),
@@ -349,6 +362,7 @@ def _apply_mechanism_gate(args: argparse.Namespace) -> None:
     args.post_refit_mass_greedy = bool(args.mass_selector_gap_gate)
     args.vp_routing = bool(args.vp_routing_gate)
     args.vp_joint_budget = bool(args.vp_joint_budget_gate)
+    args.pairwise_value_tax_audit = False
     args.two_step_lookahead_audit = bool(args.two_step_lookahead_gate)
     args.lookahead_checkpoints = DEFAULT_LOOKAHEAD_CHECKPOINTS
     if args.vp_joint_budget_gate:
@@ -499,6 +513,33 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError(
             "joint-eval-budgets require --joint-value-transition-audit"
         )
+    if args.pairwise_value_tax_audit:
+        if not args.vp_joint_budget:
+            raise ValueError(
+                "pairwise-value-tax-audit requires --vp-joint-budget"
+            )
+        if args.joint_value_transition_audit:
+            raise ValueError(
+                "pairwise-value-tax-audit cannot be combined with "
+                "joint-value-transition-audit"
+            )
+        if budgets != tuple(range(32, 513, 32)):
+            raise ValueError(
+                "pairwise-value-tax-audit locks --budgets=32,64,...,512"
+            )
+        if args.query_config != "repeat":
+            raise ValueError(
+                "pairwise-value-tax-audit locks --query-config=repeat"
+            )
+        if joint_selectors != (MASS_METHOD_ID,):
+            raise ValueError(
+                "pairwise-value-tax-audit locks --joint-selectors=mass_omp"
+            )
+        if joint_modes != ("independent_refit",):
+            raise ValueError(
+                "pairwise-value-tax-audit locks "
+                "--joint-fit-modes=independent_refit"
+            )
     if args.vp_joint_budget:
         if (
             args.post_refit_mass_greedy
@@ -1204,6 +1245,8 @@ def _vp_joint_budget_execution_summary(
     value_transition_audit: bool = False,
     evaluation_budgets: Sequence[int] = (),
     value_transition_beta_regimes: Sequence[str] = (),
+    pairwise_value_tax_record_count: int = 0,
+    pairwise_value_tax_audit: bool = False,
 ) -> Dict:
     """Technical completeness check; deliberately no scientific threshold."""
 
@@ -1230,6 +1273,11 @@ def _vp_joint_budget_execution_summary(
         * len(value_transition_beta_regimes)
         * max(0, len(evaluation_budgets) - 1)
         if value_transition_audit
+        else 0
+    )
+    expected_pairwise_value_tax_records = (
+        expected_unit_count * len(selector_ids) * 36
+        if pairwise_value_tax_audit
         else 0
     )
     digests_complete_and_distinct = bool(qfit_digest_registry) and all(
@@ -1280,6 +1328,32 @@ def _vp_joint_budget_execution_summary(
         < 1e-8
         for row in diagnostics
     )
+    pairwise_invariants = bool(diagnostics) and all(
+        not pairwise_value_tax_audit
+        or (
+            bool(row.get("pairwise_value_tax_qfit_only"))
+            and int(row.get("heldout_teacher_target_cache_entries", -1)) == 0
+            and int(row.get("pairwise_value_tax_pair_count", 0)) == 36
+            and int(row.get("pairwise_value_tax_record_count", 0)) == 36
+            and float(
+                row.get(
+                    "maximum_pairwise_decomposition_error_relative_target",
+                    float("inf"),
+                )
+            )
+            <= 1e-9
+            and float(
+                row.get(
+                    "maximum_pairwise_residualized_identity_error_relative_target",
+                    float("inf"),
+                )
+            )
+            <= 1e-9
+            and bool(row.get("pairwise_value_tax_scalar_records_only"))
+            and bool(row.get("pairwise_value_tax_nested_support_verified"))
+        )
+        for row in diagnostics
+    )
     execution_complete = all(
         (
             len(failures) == 0,
@@ -1289,11 +1363,14 @@ def _vp_joint_budget_execution_summary(
             trajectory_record_count == expected_trajectory_records,
             dense_prefix_record_count == expected_dense_prefix_records,
             value_transition_record_count == expected_value_transition_records,
+            pairwise_value_tax_record_count
+            == expected_pairwise_value_tax_records,
             digests_complete_and_distinct,
             parameters_finite,
             strict_prefix_consistent,
             order_only_boundary,
             transition_invariants,
+            pairwise_invariants,
         )
     )
     return {
@@ -1320,11 +1397,19 @@ def _vp_joint_budget_execution_summary(
         "observed_dense_prefix_record_count": dense_prefix_record_count,
         "expected_value_transition_record_count": expected_value_transition_records,
         "observed_value_transition_record_count": value_transition_record_count,
+        "pairwise_value_tax_audit": bool(pairwise_value_tax_audit),
+        "expected_pairwise_value_tax_record_count": (
+            expected_pairwise_value_tax_records
+        ),
+        "observed_pairwise_value_tax_record_count": (
+            pairwise_value_tax_record_count
+        ),
         "qfit_seed_digests_complete_and_distinct": digests_complete_and_distinct,
         "parameters_finite": parameters_finite,
         "strict_mode_prefix_consistent": strict_prefix_consistent,
         "order_only_boundary_verified": order_only_boundary,
         "value_transition_invariants_verified": transition_invariants,
+        "pairwise_value_tax_invariants_verified": pairwise_invariants,
     }
 
 
@@ -1427,6 +1512,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             value_transition_beta_regimes=tuple(
                 args.value_transition_beta_regimes
             ),
+            pairwise_value_tax_audit=bool(args.pairwise_value_tax_audit),
         )
         if args.vp_joint_budget
         else None
@@ -1455,6 +1541,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     joint_objective_records: List[Dict] = []
     dense_prefix_tax_records: List[Dict] = []
     value_transition_records: List[Dict] = []
+    pairwise_value_tax_records: List[Dict] = []
     diagnostics: List[Dict] = []
     sample_metadata: List[Dict] = []
     failures: List[Dict] = []
@@ -1652,6 +1739,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 {**row, **provenance}
                                 for row in result.value_transition_records
                             )
+                            pairwise_value_tax_records.extend(
+                                {**row, **provenance}
+                                for row in result.pairwise_value_tax_records
+                            )
                         else:
                             candidate_records.extend(
                                 {**row, **provenance}
@@ -1795,6 +1886,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     layer_budget_tax_summary = build_layer_budget_tax_summary(
         joint_budget_method_records
+    )
+    pairwise_value_tax_summary = build_pairwise_value_tax_summary(
+        pairwise_value_tax_records
     )
     gate_summary = _gate_summary(
         paired_summary,
@@ -2027,12 +2121,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             value_transition_beta_regimes=(
                 joint_config.value_transition_beta_regimes
             ),
+            pairwise_value_tax_record_count=len(pairwise_value_tax_records),
+            pairwise_value_tax_audit=joint_config.pairwise_value_tax_audit,
         )
         gate_summary = {
             "experiment": (
-                "frozen_vp_multi_budget_joint_lsq"
-                if FROZEN_VP_SELECTOR_KIND in joint_config.selector_kinds
-                else "mass_omp_multi_budget_joint_lsq"
+                "mass_omp_pairwise_fixed_routing_value_tax"
+                if joint_config.pairwise_value_tax_audit
+                else (
+                    "frozen_vp_multi_budget_joint_lsq"
+                    if FROZEN_VP_SELECTOR_KIND in joint_config.selector_kinds
+                    else "mass_omp_multi_budget_joint_lsq"
+                )
             ),
             "conclusion": vp_joint_budget_gate["status"],
             "execution_complete": vp_joint_budget_gate["execution_complete"],
@@ -2167,6 +2267,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 output_dir / "value_transition_records.csv",
                 value_transition_records,
             )
+        if joint_config.pairwise_value_tax_audit:
+            _write_jsonl(
+                output_dir / "pairwise_value_tax_records.jsonl",
+                pairwise_value_tax_records,
+            )
+            _write_csv(
+                output_dir / "pairwise_value_tax_records.csv",
+                pairwise_value_tax_records,
+            )
+            _write_jsonl(
+                output_dir / "pairwise_value_tax_summary.jsonl",
+                pairwise_value_tax_summary,
+            )
+            _write_csv(
+                output_dir / "pairwise_value_tax_summary.csv",
+                pairwise_value_tax_summary,
+            )
     _write_jsonl(output_dir / "sample_metadata.jsonl", sample_metadata)
     _write_jsonl(output_dir / "diagnostics.jsonl", diagnostics)
     _write_jsonl(output_dir / "failures.jsonl", failures)
@@ -2250,9 +2367,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_config.update(
             {
                 "experiment": (
-                    "frozen_vp_multi_budget_joint_lsq"
-                    if FROZEN_VP_SELECTOR_KIND in joint_config.selector_kinds
-                    else "mass_omp_multi_budget_joint_lsq"
+                    "mass_omp_pairwise_fixed_routing_value_tax"
+                    if joint_config.pairwise_value_tax_audit
+                    else (
+                        "frozen_vp_multi_budget_joint_lsq"
+                        if FROZEN_VP_SELECTOR_KIND in joint_config.selector_kinds
+                        else "mass_omp_multi_budget_joint_lsq"
+                    )
                 ),
                 "method_ids": list(joint_selector_ids),
                 "selector_ids": list(joint_selector_ids),
@@ -2269,6 +2390,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "value_transition_beta_regimes": list(
                     joint_config.value_transition_beta_regimes
                 ),
+                "pairwise_value_tax_audit": bool(
+                    joint_config.pairwise_value_tax_audit
+                ),
+                "pairwise_value_tax_qfit_only": bool(
+                    joint_config.pairwise_value_tax_audit
+                ),
+                "pairwise_value_tax_pair_families": (
+                    ["adjacent", "doubling", "anchor32"]
+                    if joint_config.pairwise_value_tax_audit
+                    else []
+                ),
+                "pairwise_value_tax_expected_pairs_per_unit": (
+                    36 if joint_config.pairwise_value_tax_audit else 0
+                ),
+                "pairwise_value_tax_rank_rtol": float(
+                    joint_config.pairwise_value_tax_rank_rtol
+                ),
+                "pairwise_value_tax_low_curvature_relative_cutoff": float(
+                    joint_config.pairwise_value_tax_low_curvature_relative_cutoff
+                ),
+                "pairwise_value_tax_normalization": (
+                    "single_target_energy_sum_of_two_budget_regrets"
+                    if joint_config.pairwise_value_tax_audit
+                    else None
+                ),
                 "include_vp_routing": False,
                 "output_greedy_executed": False,
                 "rerouting_vp_executed": False,
@@ -2277,9 +2423,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     for mode in ("joint_shared_sum", "max_budget_anchor")
                     if mode in joint_config.fit_modes
                 ],
-                "strict_elastic": "mode_dependent",
-                "multi_budget_loss": True,
-                "budget_objective": "weighted_budget_sum",
+                "strict_elastic": (
+                    "value_prefix_only"
+                    if joint_config.pairwise_value_tax_audit
+                    else "mode_dependent"
+                ),
+                "multi_budget_loss": not joint_config.pairwise_value_tax_audit,
+                "budget_objective": (
+                    "pairwise_equal_sum_value_tax"
+                    if joint_config.pairwise_value_tax_audit
+                    else "weighted_budget_sum"
+                ),
                 "beta_solver": "lstsq_clamp",
                 "value_solver": "stacked_or_independent_ordinary_lstsq",
                 "gradient_optimizer_used": False,
@@ -2302,6 +2456,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"layer_budget_tax_summary={len(layer_budget_tax_summary)} "
             f"dense_prefix_tax_records={len(dense_prefix_tax_records)} "
             f"value_transition_records={len(value_transition_records)} "
+            f"pairwise_value_tax_records={len(pairwise_value_tax_records)} "
+            f"pairwise_value_tax_summary={len(pairwise_value_tax_summary)} "
             f"failures={len(failures)} "
             f"conclusion={gate_summary['conclusion']}"
         )

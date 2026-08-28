@@ -9,7 +9,9 @@ every order and registered cache parameter tensor has been frozen.
 
 from __future__ import annotations
 
+import hashlib
 import math
+import random
 from dataclasses import dataclass, field
 from statistics import median
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -38,10 +40,12 @@ from compaction.analysis.output_greedy import (
     tensor_row_multiset_digest,
 )
 from compaction.analysis.value_projection import (
+    DEFAULT_RANK_RTOL,
     ProjectionOracle as _ProjectionOracle,
     fit_frozen_prefix_extension,
     matrix_svd_stats as _matrix_svd_stats,
     nonnegative_penalty as _shared_nonnegative_penalty,
+    pairwise_shared_prefix_value_tax,
     projection_oracle as _projection_oracle,
 )
 
@@ -63,6 +67,7 @@ SHARING_TAX_FIT_MODES = (
 VALUE_TRANSITION_BETA_REGIMES = ("shared_beta", "zero_beta")
 PREFIX_SCALING_TOLERANCE = 1e-6
 SHAPLEY_CLOSURE_TOLERANCE = 1e-8
+PAIRWISE_VALUE_TAX_LOW_CURVATURE_RELATIVE_CUTOFF = 1e-3
 
 FIT_MODE_FLAGS = {
     "independent_refit": (False, True, True),
@@ -86,6 +91,11 @@ class VPJointBudgetConfig:
     value_transition_audit: bool = False
     evaluation_budgets: Tuple[int, ...] = ()
     value_transition_beta_regimes: Tuple[str, ...] = VALUE_TRANSITION_BETA_REGIMES
+    pairwise_value_tax_audit: bool = False
+    pairwise_value_tax_rank_rtol: float = DEFAULT_RANK_RTOL
+    pairwise_value_tax_low_curvature_relative_cutoff: float = (
+        PAIRWISE_VALUE_TAX_LOW_CURVATURE_RELATIVE_CUTOFF
+    )
 
     def __post_init__(self) -> None:
         budgets = tuple(int(value) for value in self.budgets)
@@ -149,6 +159,35 @@ class VPJointBudgetConfig:
                 "Value-transition audit requires independent_refit, "
                 "shared_beta_only, shared_value_only, and joint_shared_sum"
             )
+        if self.pairwise_value_tax_audit:
+            if self.value_transition_audit:
+                raise ValueError(
+                    "pairwise Value-tax audit cannot be combined with the legacy "
+                    "Value-transition audit"
+                )
+            if selector_kinds != (MASS_METHOD_ID,):
+                raise ValueError(
+                    "pairwise Value-tax audit requires selector_kinds=(mass_omp,)"
+                )
+            if modes != ("independent_refit",):
+                raise ValueError(
+                    "pairwise Value-tax audit requires fit_modes=(independent_refit,)"
+                )
+            if budgets != tuple(range(32, 513, 32)):
+                raise ValueError(
+                    "pairwise Value-tax audit locks budgets=32,64,...,512"
+                )
+            if not math.isfinite(float(self.pairwise_value_tax_rank_rtol)) or float(
+                self.pairwise_value_tax_rank_rtol
+            ) <= 0.0:
+                raise ValueError("pairwise Value-tax rank_rtol must be positive")
+            cutoff = float(
+                self.pairwise_value_tax_low_curvature_relative_cutoff
+            )
+            if not math.isfinite(cutoff) or not 0.0 < cutoff < 1.0:
+                raise ValueError(
+                    "pairwise Value-tax low-curvature cutoff must lie in (0, 1)"
+                )
         if self.candidate_pool_size <= 0:
             raise ValueError("candidate_pool_size must be positive")
         if self.epsilon <= 0:
@@ -198,6 +237,7 @@ class VPJointBudgetResult:
     trajectory_records: List[Dict]
     dense_prefix_tax_records: List[Dict]
     value_transition_records: List[Dict]
+    pairwise_value_tax_records: List[Dict]
     diagnostics: Dict
     orders: Dict[str, Tuple[int, ...]]
     caches: Dict[Tuple[str, str, int], JointBudgetCache] = field(repr=False)
@@ -310,6 +350,18 @@ def _test_metrics(
         "num_test_queries": query_count,
         "num_test_questions": len(question_ids),
         "num_test_query_heads": len(query_head_ids),
+    }
+
+
+def _empty_test_metrics() -> Dict[str, object]:
+    return {
+        "l_output_test": None,
+        "test_output_sse": None,
+        "test_target_sse": None,
+        "mass_sse_test": None,
+        "num_test_queries": 0,
+        "num_test_questions": 0,
+        "num_test_query_heads": 0,
     }
 
 
@@ -934,6 +986,127 @@ def _value_transition_records_for_selector(
     return records
 
 
+def pairwise_value_tax_budget_pairs(
+    budgets: Sequence[int],
+) -> Tuple[Dict[str, object], ...]:
+    """Return the de-duplicated adjacent, doubling, and minimum-anchor pairs."""
+
+    normalized = tuple(int(value) for value in budgets)
+    if normalized != tuple(range(32, 513, 32)):
+        raise ValueError(
+            "pairwise Value-tax pair families require budgets=32,64,...,512"
+        )
+    if len(normalized) < 2 or any(
+        left >= right for left, right in zip(normalized, normalized[1:])
+    ):
+        raise ValueError("pairwise Value-tax budgets must be strictly increasing")
+    budget_set = set(normalized)
+    pairs: Dict[Tuple[int, int], Dict[str, object]] = {}
+
+    def register(low: int, high: int, family: str) -> None:
+        key = (int(low), int(high))
+        row = pairs.setdefault(
+            key,
+            {
+                "from_budget": key[0],
+                "to_budget": key[1],
+                "is_adjacent": False,
+                "is_doubling": False,
+                "is_anchor32": False,
+            },
+        )
+        row[family] = True
+
+    for low, high in zip(normalized, normalized[1:]):
+        register(low, high, "is_adjacent")
+    for low in normalized:
+        high = 2 * low
+        if high in budget_set:
+            register(low, high, "is_doubling")
+    anchor = normalized[0]
+    for high in normalized[1:]:
+        register(anchor, high, "is_anchor32")
+    return tuple(
+        {
+            **pairs[key],
+            "pair_family_count": sum(
+                bool(pairs[key][field])
+                for field in ("is_adjacent", "is_doubling", "is_anchor32")
+            ),
+        }
+        for key in sorted(pairs)
+    )
+
+
+def _pairwise_value_tax_records_for_selector(
+    *,
+    problem: OutputGreedyProblem,
+    selector_id: str,
+    ordered_indices: Tuple[int, ...],
+    per_budget_beta: Mapping[int, torch.Tensor],
+    per_budget_design: Mapping[int, torch.Tensor],
+    y_fit: torch.Tensor,
+    config: VPJointBudgetConfig,
+) -> List[Dict]:
+    records: List[Dict] = []
+    for pair in pairwise_value_tax_budget_pairs(config.budgets):
+        low_budget = int(pair["from_budget"])
+        high_budget = int(pair["to_budget"])
+        routing_low = per_budget_design[low_budget].detach().double()
+        routing_high = per_budget_design[high_budget].detach().double()
+        routing_prefix = routing_high[:, :low_budget]
+        routing_suffix = routing_high[:, low_budget:high_budget]
+        oracle = pairwise_shared_prefix_value_tax(
+            routing_low,
+            routing_prefix,
+            routing_suffix,
+            y_fit,
+            config.epsilon,
+            rank_rtol=config.pairwise_value_tax_rank_rtol,
+            low_curvature_relative_cutoff=(
+                config.pairwise_value_tax_low_curvature_relative_cutoff
+            ),
+        )
+        record = {
+            "sample_id": problem.sample_id,
+            "layer_id": problem.layer_id,
+            "kv_head_id": problem.kv_head_id,
+            "selector_id": selector_id,
+            **pair,
+            "step_tokens": high_budget - low_budget,
+            "support_hash_from": support_digest(
+                ordered_indices[:low_budget]
+            ),
+            "support_hash_to": support_digest(
+                ordered_indices[:high_budget]
+            ),
+            "support_indices_from": ",".join(
+                str(index) for index in ordered_indices[:low_budget]
+            ),
+            "support_indices_to": ",".join(
+                str(index) for index in ordered_indices[:high_budget]
+            ),
+            "beta_hash_from": tensor_digest(per_budget_beta[low_budget]),
+            "beta_hash_to": tensor_digest(per_budget_beta[high_budget]),
+            "beta_source": "budget_specific_mass_lstsq_clamp",
+            "routing_source": "budget_specific_beta_fixed_before_value_audit",
+            "routing_precision": str(per_budget_design[low_budget].dtype),
+            "value_audit_precision": "torch.float64",
+            "fit_split": "q_fit",
+            "qtest_evaluated": False,
+            "strict_value_prefix_reuse": True,
+            "complete_strict_k_beta_value_contract": False,
+            "nested_support_verified": True,
+            **oracle.metrics,
+        }
+        if any(isinstance(value, torch.Tensor) for value in record.values()):
+            raise RuntimeError(
+                "pairwise Value-tax audit attempted to emit a Tensor record field"
+            )
+        records.append(record)
+    return records
+
+
 def _mode_sources(mode: str, budget: int, maximum_budget: int) -> Tuple[str, str]:
     if mode == "independent_refit":
         return f"budget_{budget}_mass_lstsq_clamp", f"budget_{budget}_value_lstsq"
@@ -1014,12 +1187,25 @@ def run_vp_joint_budget_experiment(
             ).float()
             for budget in fitted_prefix_budgets
         }
-        shared_beta, beta_diagnostics = solve_shared_beta(
-            omp, problem, ordered_indices, multi_config
+        needs_shared_beta = bool(
+            set(config.fit_modes).intersection(
+                {"shared_beta_only", "joint_shared_sum"}
+            )
+            or config.value_transition_audit
         )
-        shared_beta = shared_beta.float()
+        shared_beta: Optional[torch.Tensor] = None
+        beta_diagnostics: Dict = {}
+        if needs_shared_beta:
+            shared_beta, beta_diagnostics = solve_shared_beta(
+                omp, problem, ordered_indices, multi_config
+            )
+            shared_beta = shared_beta.float()
         shared_beta_diagnostics[selector_id] = beta_diagnostics
-        maximum_beta = per_budget_beta[maximum_budget].clone()
+        maximum_beta = (
+            per_budget_beta[maximum_budget].clone()
+            if "max_budget_anchor" in config.fit_modes
+            else None
+        )
 
         per_budget_design = {
             budget: compact_design(
@@ -1029,51 +1215,84 @@ def run_vp_joint_budget_experiment(
             )
             for budget in fitted_prefix_budgets
         }
-        shared_beta_design = {
-            budget: compact_design(
-                problem.q_fit,
-                ordered_keys[:budget],
-                shared_beta[:budget],
-            )
-            for budget in fitted_prefix_budgets
-        }
-        maximum_beta_design = {
-            budget: compact_design(
-                problem.q_fit,
-                ordered_keys[:budget],
-                maximum_beta[:budget],
-            )
-            for budget in fitted_prefix_budgets
-        }
+        shared_beta_design = (
+            {
+                budget: compact_design(
+                    problem.q_fit,
+                    ordered_keys[:budget],
+                    shared_beta[:budget],
+                )
+                for budget in fitted_prefix_budgets
+            }
+            if shared_beta is not None
+            else {}
+        )
+        maximum_beta_design = (
+            {
+                budget: compact_design(
+                    problem.q_fit,
+                    ordered_keys[:budget],
+                    maximum_beta[:budget],
+                )
+                for budget in fitted_prefix_budgets
+            }
+            if maximum_beta is not None
+            else {}
+        )
         independent_value = {
             budget: solve_value_lsq(per_budget_design[budget], y_fit, ridge=0.0)
             for budget in fitted_prefix_budgets
         }
-        shared_beta_independent_value = {
-            budget: solve_value_lsq(shared_beta_design[budget], y_fit, ridge=0.0)
-            for budget in fitted_prefix_budgets
-        }
-        shared_value = fit_joint_value(per_budget_design, y_fit, multi_config)
-        joint_shared_value = fit_joint_value(
-            shared_beta_design, y_fit, multi_config
+        shared_beta_independent_value = (
+            {
+                budget: solve_value_lsq(
+                    shared_beta_design[budget], y_fit, ridge=0.0
+                )
+                for budget in fitted_prefix_budgets
+            }
+            if "shared_beta_only" in config.fit_modes
+            or config.value_transition_audit
+            else {}
         )
-        maximum_value = solve_value_lsq(
-            maximum_beta_design[maximum_budget], y_fit, ridge=0.0
+        shared_value = (
+            fit_joint_value(per_budget_design, y_fit, multi_config)
+            if "shared_value_only" in config.fit_modes
+            or config.value_transition_audit
+            else None
+        )
+        joint_shared_value = (
+            fit_joint_value(shared_beta_design, y_fit, multi_config)
+            if "joint_shared_sum" in config.fit_modes
+            or config.value_transition_audit
+            else None
+        )
+        maximum_value = (
+            solve_value_lsq(
+                maximum_beta_design[maximum_budget], y_fit, ridge=0.0
+            )
+            if "max_budget_anchor" in config.fit_modes
+            else None
+        )
+        parameter_digests = (
+            (
+                tensor_digest(shared_beta),
+                tensor_digest(shared_value),
+                tensor_digest(joint_shared_value),
+            )
+            if config.value_transition_audit
+            else ()
         )
         audit_states[selector_id] = {
             "ordered_indices": ordered_indices,
             "ordered_keys": ordered_keys,
             "per_budget_beta": per_budget_beta,
+            "per_budget_design": per_budget_design,
             "independent_value": independent_value,
             "shared_beta": shared_beta,
             "shared_beta_independent_value": shared_beta_independent_value,
             "shared_value": shared_value,
             "joint_shared_value": joint_shared_value,
-            "parameter_digests": (
-                tensor_digest(shared_beta),
-                tensor_digest(shared_value),
-                tensor_digest(joint_shared_value),
-            ),
+            "parameter_digests": parameter_digests,
         }
 
         for mode in config.fit_modes:
@@ -1083,15 +1302,21 @@ def run_vp_joint_budget_experiment(
                     beta = per_budget_beta[budget]
                     value = independent_value[budget]
                 elif mode == "shared_beta_only":
+                    assert shared_beta is not None
                     beta = shared_beta[:budget]
                     value = shared_beta_independent_value[budget]
                 elif mode == "shared_value_only":
+                    assert shared_value is not None
                     beta = per_budget_beta[budget]
                     value = shared_value[:budget]
                 elif mode == "joint_shared_sum":
+                    assert shared_beta is not None
+                    assert joint_shared_value is not None
                     beta = shared_beta[:budget]
                     value = joint_shared_value[:budget]
                 elif mode == "max_budget_anchor":
+                    assert maximum_beta is not None
+                    assert maximum_value is not None
                     beta = maximum_beta[:budget]
                     value = maximum_value[:budget]
                 else:  # protected by config validation
@@ -1143,9 +1368,28 @@ def run_vp_joint_budget_experiment(
     if not beta_prefix_consistent or not value_prefix_consistent:
         raise AssertionError("shared parameters are not exact maximum-tensor prefixes")
 
-    # The only held-out materialization happens after every registered beta and
-    # Value tensor has frozen; these targets are never passed to a solver.
-    test_targets = _build_test_target_cache(problem)
+    pairwise_value_tax_records: List[Dict] = []
+    if config.pairwise_value_tax_audit:
+        for selector_id, state in audit_states.items():
+            pairwise_value_tax_records.extend(
+                _pairwise_value_tax_records_for_selector(
+                    problem=problem,
+                    selector_id=selector_id,
+                    ordered_indices=state["ordered_indices"],
+                    per_budget_beta=state["per_budget_beta"],
+                    per_budget_design=state["per_budget_design"],
+                    y_fit=y_fit,
+                    config=config,
+                )
+            )
+
+    # Pairwise Value tax is deliberately Q-fit-only.  Legacy joint-budget
+    # modes retain their held-out behavior unchanged.
+    test_targets = (
+        ()
+        if config.pairwise_value_tax_audit
+        else _build_test_target_cache(problem)
+    )
 
     dense_prefix_tax_records: List[Dict] = []
     value_transition_records: List[Dict] = []
@@ -1236,8 +1480,12 @@ def run_vp_joint_budget_experiment(
                     config.epsilon,
                     attention_bias=problem.attention_bias_fit,
                 )
-                test = _test_metrics(
-                    problem, cache, config.epsilon, test_targets
+                test = (
+                    _empty_test_metrics()
+                    if config.pairwise_value_tax_audit
+                    else _test_metrics(
+                        problem, cache, config.epsilon, test_targets
+                    )
                 )
                 method_records.append(
                     {
@@ -1289,8 +1537,12 @@ def run_vp_joint_budget_experiment(
                         ),
                         "selection_split": "q_fit",
                         "fit_split": "q_fit",
-                        "evaluation_split": "q_test",
-                        "heldout_after_qfit_frozen": True,
+                        "evaluation_split": (
+                            None
+                            if config.pairwise_value_tax_audit
+                            else "q_test"
+                        ),
+                        "heldout_after_qfit_frozen": not config.pairwise_value_tax_audit,
                         "beta_prefix_of_maximum": not budget_specific_beta,
                         "value_prefix_of_maximum": not budget_specific_value,
                         "parameters_finite": True,
@@ -1368,6 +1620,43 @@ def run_vp_joint_budget_experiment(
         ),
         "dense_prefix_tax_record_count": len(dense_prefix_tax_records),
         "value_transition_record_count": len(value_transition_records),
+        "pairwise_value_tax_audit": bool(config.pairwise_value_tax_audit),
+        "pairwise_value_tax_record_count": len(pairwise_value_tax_records),
+        "pairwise_value_tax_pair_count": len(
+            pairwise_value_tax_budget_pairs(config.budgets)
+        )
+        if config.pairwise_value_tax_audit
+        else 0,
+        "pairwise_value_tax_rank_rtol": float(
+            config.pairwise_value_tax_rank_rtol
+        ),
+        "pairwise_value_tax_low_curvature_relative_cutoff": float(
+            config.pairwise_value_tax_low_curvature_relative_cutoff
+        ),
+        "pairwise_value_tax_qfit_only": bool(config.pairwise_value_tax_audit),
+        "maximum_pairwise_decomposition_error_relative_target": max(
+            (
+                float(row["decomposition_error_relative_target"])
+                for row in pairwise_value_tax_records
+            ),
+            default=0.0,
+        ),
+        "maximum_pairwise_residualized_identity_error_relative_target": max(
+            (
+                float(row["residualized_high_identity_error_relative_target"])
+                for row in pairwise_value_tax_records
+            ),
+            default=0.0,
+        ),
+        "pairwise_value_tax_scalar_records_only": all(
+            not isinstance(value, torch.Tensor)
+            for row in pairwise_value_tax_records
+            for value in row.values()
+        ),
+        "pairwise_value_tax_nested_support_verified": all(
+            bool(row.get("nested_support_verified"))
+            for row in pairwise_value_tax_records
+        ),
         "heldout_teacher_target_cache_entries": sum(
             len(group) for group in test_targets
         ),
@@ -1407,6 +1696,7 @@ def run_vp_joint_budget_experiment(
         trajectory_records=order_result.trajectory_records,
         dense_prefix_tax_records=dense_prefix_tax_records,
         value_transition_records=value_transition_records,
+        pairwise_value_tax_records=pairwise_value_tax_records,
         diagnostics=diagnostics,
         orders=order_result.orders,
         caches=caches,
@@ -1492,6 +1782,166 @@ def _aggregate_metric_rows(
                 row[f"negative_cell_count_{metric}"] = sum(value < 0 for value in values)
             summary_rows.append(row)
     return [*seed_rows, *cell_rows, *summary_rows]
+
+
+PAIRWISE_VALUE_TAX_SUMMARY_METRICS = (
+    "t_norm",
+    "t_rel",
+    "shared_low_budget_tax_sse",
+    "shared_high_budget_tax_sse",
+    "shared_low_budget_tax_relative_target",
+    "shared_high_budget_tax_relative_target",
+    "value_drift_frobenius",
+    "value_drift_relative_mu_b",
+    "d_b_sq",
+    "d_B_sq",
+    "d_b_sq_relative_target",
+    "d_B_sq_relative_target",
+    "top1_curvature_mode_tax_fraction",
+    "top5_curvature_mode_tax_fraction",
+    "top10_curvature_mode_tax_fraction",
+    "low_curvature_tax_fraction",
+)
+
+
+def _pairwise_bootstrap_seed(parts: Sequence[object]) -> int:
+    payload = "|".join(str(value) for value in parts).encode("utf-8")
+    return int.from_bytes(hashlib.sha256(payload).digest()[:8], "big")
+
+
+def _bootstrap_median_interval(
+    values: Sequence[float],
+    replicates: int,
+    seed: int,
+) -> Tuple[float, float, float]:
+    if not values:
+        raise ValueError("bootstrap median requires at least one value")
+    if replicates <= 0:
+        raise ValueError("bootstrap replicates must be positive")
+    rng = random.Random(int(seed))
+    bootstrap = sorted(
+        median(rng.choices(values, k=len(values))) for _ in range(replicates)
+    )
+
+    def quantile(probability: float) -> float:
+        if len(bootstrap) == 1:
+            return float(bootstrap[0])
+        position = probability * (len(bootstrap) - 1)
+        lower = int(math.floor(position))
+        upper = int(math.ceil(position))
+        fraction = position - lower
+        return float(
+            bootstrap[lower] * (1.0 - fraction)
+            + bootstrap[upper] * fraction
+        )
+
+    return quantile(0.025), quantile(0.5), quantile(0.975)
+
+
+def build_pairwise_value_tax_summary(
+    records: Sequence[Mapping[str, object]],
+    bootstrap_replicates: int = 10_000,
+) -> List[Dict]:
+    """Aggregate pair metrics as head median, seed median, then article median."""
+
+    if bootstrap_replicates <= 0:
+        raise ValueError("bootstrap_replicates must be positive")
+    if not records:
+        return []
+    pair_fields = (
+        "selector_id",
+        "from_budget",
+        "to_budget",
+        "is_adjacent",
+        "is_doubling",
+        "is_anchor32",
+        "pair_family_count",
+    )
+    head_group_fields = (
+        "sample_id",
+        "dataset_index",
+        "layer_id",
+        "fit_seed",
+        *pair_fields,
+    )
+    head_medians: List[Dict] = []
+    for key, rows in _group_rows(records, head_group_fields).items():
+        row = {name: value for name, value in zip(head_group_fields, key)}
+        row["head_count"] = len(rows)
+        for metric in PAIRWISE_VALUE_TAX_SUMMARY_METRICS:
+            values = [
+                float(item[metric])
+                for item in rows
+                if item.get(metric) is not None
+            ]
+            row[f"head_median_{metric}"] = median(values) if values else None
+        head_medians.append(row)
+
+    seed_group_fields = (
+        "sample_id",
+        "dataset_index",
+        "layer_id",
+        *pair_fields,
+    )
+    article_cells: List[Dict] = []
+    for key, rows in _group_rows(head_medians, seed_group_fields).items():
+        row = {name: value for name, value in zip(seed_group_fields, key)}
+        row["seed_count"] = len(rows)
+        row["head_count_min"] = min(int(item["head_count"]) for item in rows)
+        row["head_count_max"] = max(int(item["head_count"]) for item in rows)
+        for metric in PAIRWISE_VALUE_TAX_SUMMARY_METRICS:
+            field = f"head_median_{metric}"
+            values = [
+                float(item[field])
+                for item in rows
+                if item.get(field) is not None
+            ]
+            row[f"seed_median_head_median_{metric}"] = (
+                median(values) if values else None
+            )
+        article_cells.append(row)
+
+    summary_fields = ("layer_id", *pair_fields)
+    summaries: List[Dict] = []
+    for key, rows in _group_rows(article_cells, summary_fields).items():
+        row = {name: value for name, value in zip(summary_fields, key)}
+        row.update(
+            {
+                "record_level": "layer_pair_article_summary",
+                "article_count": len(rows),
+                "seed_count_min": min(int(item["seed_count"]) for item in rows),
+                "seed_count_max": max(int(item["seed_count"]) for item in rows),
+                "head_count_min": min(int(item["head_count_min"]) for item in rows),
+                "head_count_max": max(int(item["head_count_max"]) for item in rows),
+                "bootstrap_replicates": int(bootstrap_replicates),
+                "aggregation_order": "kv_head_median_then_seed_median_then_article_median",
+            }
+        )
+        for metric in PAIRWISE_VALUE_TAX_SUMMARY_METRICS:
+            field = f"seed_median_head_median_{metric}"
+            values = [
+                float(item[field])
+                for item in rows
+                if item.get(field) is not None
+            ]
+            row[f"article_count_{metric}"] = len(values)
+            if not values:
+                row[f"article_median_{metric}"] = None
+                row[f"bootstrap_median_p025_{metric}"] = None
+                row[f"bootstrap_median_p500_{metric}"] = None
+                row[f"bootstrap_median_p975_{metric}"] = None
+                continue
+            lower, center, upper = _bootstrap_median_interval(
+                values,
+                bootstrap_replicates,
+                _pairwise_bootstrap_seed((*key, metric)),
+            )
+            row[f"article_median_{metric}"] = median(values)
+            row[f"bootstrap_median_p025_{metric}"] = lower
+            row[f"bootstrap_median_p500_{metric}"] = center
+            row[f"bootstrap_median_p975_{metric}"] = upper
+        summaries.append(row)
+    return summaries
 
 
 def build_selector_joint_summary(
@@ -1940,13 +2390,17 @@ __all__ = [
     "FIT_MODE_FLAGS",
     "JOINT_FIT_MODES",
     "JOINT_SELECTOR_KINDS",
+    "PAIRWISE_VALUE_TAX_LOW_CURVATURE_RELATIVE_CUTOFF",
+    "PAIRWISE_VALUE_TAX_SUMMARY_METRICS",
     "SHARING_TAX_FIT_MODES",
     "VALUE_TRANSITION_BETA_REGIMES",
     "JointBudgetCache",
     "VPJointBudgetConfig",
     "VPJointBudgetResult",
     "build_parameter_sharing_summary",
+    "build_pairwise_value_tax_summary",
     "build_layer_budget_tax_summary",
     "build_selector_joint_summary",
+    "pairwise_value_tax_budget_pairs",
     "run_vp_joint_budget_experiment",
 ]

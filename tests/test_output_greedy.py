@@ -5,6 +5,7 @@ from unittest import mock
 import torch
 
 from compaction.algorithms.omp import OMPCompaction
+from compaction.analysis import output_greedy as output_greedy_module
 from compaction.analysis import vp_joint_budget as vp_joint_budget_module
 from compaction.analysis.output_greedy import (
     HYBRID_FULL_GAIN_MIN_RELATIVE,
@@ -26,6 +27,7 @@ from compaction.analysis.output_greedy import (
     build_hybrid_summary,
     build_mass_selector_gap_summary,
     build_output_greedy_paired_summary,
+    build_two_step_lookahead_summary,
     build_vp_routing_summary,
     run_output_greedy_audit,
     select_mass_and_frozen_vp_orders,
@@ -727,6 +729,151 @@ class OutputGreedyCoreTest(unittest.TestCase):
                         rtol=1e-6,
                     )
                 )
+    def test_two_step_oracle_recomputes_inner_screen_and_can_switch(self):
+        problem = make_problem(71)
+        dictionary = torch.ones(3, 5)
+        target_mass = torch.ones(3)
+        target_output = torch.zeros(3, 1)
+        losses = {
+            (0,): 10.0,
+            (0, 1): 1.0,
+            (0, 2): 2.0,
+            (0, 1, 2): 5.0,
+            (0, 1, 3): 6.0,
+            (0, 2, 3): 4.0,
+            (0, 2, 4): 0.5,
+        }
+        fit_calls = []
+        screen_calls = []
+
+        def fake_fit(
+            _dictionary,
+            _target_mass,
+            _target_output,
+            indices,
+            _omp,
+            _epsilon,
+        ):
+            indices = tuple(indices)
+            fit_calls.append(indices)
+            loss = losses[indices]
+            return output_greedy_module._SupportFit(
+                indices=indices,
+                weights=torch.ones(len(indices)),
+                beta=torch.zeros(len(indices)),
+                value=torch.zeros(len(indices), 1),
+                fit_sse=loss,
+                fit_target_sse=1.0,
+                fit_relative_sse=loss,
+                mass_sse_fit=0.0,
+                mass_objective_sse_fit=0.0,
+                mass_objective_target_sse_fit=1.0,
+                mass_objective_relative_sse_fit=0.0,
+                design=torch.ones(3, len(indices)),
+            )
+
+        def fake_screen(_dictionary, _target_mass, fit, _pool_size):
+            screen_calls.append(fit.indices)
+            candidates = {
+                (0,): [1, 2],
+                (0, 1): [2, 3],
+                (0, 2): [3, 4],
+            }[fit.indices]
+            return candidates, torch.arange(5, dtype=torch.float32)
+
+        config = OutputGreedyConfig(
+            budgets=(2, 3),
+            candidate_pool_size=2,
+            include_two_step_lookahead=True,
+            lookahead_checkpoints=(1,),
+        )
+        with mock.patch.object(
+            output_greedy_module, "_fit_support", side_effect=fake_fit
+        ), mock.patch.object(
+            output_greedy_module,
+            "_mass_candidates_from_fit",
+            side_effect=fake_screen,
+        ), mock.patch.object(
+            output_greedy_module,
+            "_test_metrics",
+            side_effect=lambda _problem, fit, _epsilon: {
+                "l_output_test": fit.fit_relative_sse
+            },
+        ):
+            records, candidates, diagnostics = (
+                output_greedy_module._run_two_step_lookahead_audit(
+                    dictionary,
+                    target_mass,
+                    target_output,
+                    problem,
+                    output_order=(0, 1, 2),
+                    omp=make_omp(),
+                    config=config,
+                    progress=None,
+                )
+            )
+
+        self.assertEqual(screen_calls, [(0,), (0, 1), (0, 2)])
+        self.assertEqual(
+            [support for support in fit_calls if len(support) == 3],
+            [(0, 1, 2), (0, 1, 3), (0, 2, 3), (0, 2, 4)],
+        )
+        self.assertEqual(diagnostics["lookahead_second_order_refit_count"], 4)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["switched"])
+        self.assertEqual(records[0]["greedy_key"], 1)
+        self.assertEqual(records[0]["lookahead_key"], 2)
+        self.assertAlmostEqual(records[0]["immediate_price_fit"], 1.0)
+        self.assertAlmostEqual(records[0]["future_regret_fit"], 4.5)
+        self.assertAlmostEqual(records[0]["future_regret_test"], 4.5)
+        self.assertEqual(len(candidates), 2)
+        self.assertTrue(
+            all(
+                row["conditional_candidate_screen_recomputed"]
+                and row[
+                    "complete_beta_value_refit_per_second_order_support"
+                ]
+                for row in candidates
+            )
+        )
+
+    def test_two_step_qtest_cannot_change_qfit_choices_or_fits(self):
+        config = OutputGreedyConfig(
+            budgets=(2, 3),
+            candidate_pool_size=3,
+            include_two_step_lookahead=True,
+            lookahead_checkpoints=(1,),
+        )
+        first = run_output_greedy_audit(
+            make_problem(73, 0.0), make_omp(), config
+        )
+        second = run_output_greedy_audit(
+            make_problem(73, 9.0), make_omp(), config
+        )
+        self.assertEqual(len(first.lookahead_records), 1)
+        frozen_fields = (
+            "greedy_key",
+            "lookahead_key",
+            "greedy_completion_key",
+            "lookahead_completion_key",
+            "switched",
+            "greedy_immediate_loss_fit",
+            "lookahead_immediate_loss_fit",
+            "immediate_price_fit",
+            "greedy_future_loss_fit",
+            "lookahead_future_loss_fit",
+            "future_regret_fit",
+        )
+        for field in frozen_fields:
+            self.assertEqual(
+                first.lookahead_records[0][field],
+                second.lookahead_records[0][field],
+            )
+        self.assertTrue(
+            first.diagnostics[
+                "lookahead_qtest_read_after_all_qfit_choices_frozen"
+            ]
+        )
 
 
 class VPJointBudgetTest(unittest.TestCase):
@@ -1285,6 +1432,47 @@ class VPJointBudgetTest(unittest.TestCase):
 
 
 class OutputGreedySummaryAndCliTest(unittest.TestCase):
+    def test_two_step_summary_aggregates_heads_before_matched_units(self):
+        rows = []
+        for seed, checkpoint, values in (
+            (0, 2, ((True, 0.2, 0.3, 0.1), (False, 0.4, 0.5, -0.1))),
+            (1, 2, ((True, 0.6, 0.7, 0.2), (True, 0.8, 0.9, 0.4))),
+        ):
+            for head, (switched, immediate, fit, test) in enumerate(values):
+                rows.append(
+                    {
+                        "sample_id": "sample",
+                        "dataset_index": 0,
+                        "layer_id": 18,
+                        "kv_head_id": head,
+                        "fit_seed": seed,
+                        "checkpoint": checkpoint,
+                        "endpoint_budget": checkpoint + 2,
+                        "switched": switched,
+                        "immediate_price_fit": immediate,
+                        "future_regret_fit": fit,
+                        "future_regret_test": test,
+                    }
+                )
+        summary = build_two_step_lookahead_summary(rows)
+        seed_rows = [
+            row
+            for row in summary
+            if row["record_type"] == "seed_checkpoint_head_summary"
+        ]
+        overall = next(
+            row for row in summary if row["record_type"] == "overall_summary"
+        )
+        self.assertEqual(len(seed_rows), 2)
+        self.assertAlmostEqual(seed_rows[0]["switch_rate"], 0.5)
+        self.assertAlmostEqual(
+            seed_rows[0]["head_median_future_regret_fit"], 0.4
+        )
+        self.assertEqual(overall["kv_head_decision_count"], 4)
+        self.assertEqual(overall["switch_count"], 3)
+        self.assertAlmostEqual(overall["switch_rate"], 0.75)
+        self.assertEqual(overall["positive_test_unit_count"], 2)
+
     def test_paired_summary_keeps_exact_seed_head_pairs(self):
         result = run_output_greedy_audit(
             make_problem(13),
@@ -1342,6 +1530,39 @@ class OutputGreedySummaryAndCliTest(unittest.TestCase):
         self.assertEqual(args.candidate_pool_size, 32)
         self.assertEqual(args.queries_per_kv_head, 2048)
         self.assertEqual(args.hybrid_cutoffs, ())
+
+    def test_two_step_lookahead_gate_freezes_oracle_protocol(self):
+        args = build_parser().parse_args(
+            [
+                "--output-dir",
+                "out",
+                "--two-step-lookahead-gate",
+                "--n-articles",
+                "5",
+                "--layers",
+                "6,30",
+                "--seeds",
+                "9",
+                "--budgets",
+                "2,3",
+                "--candidate-pool-size",
+                "7",
+                "--lookahead-checkpoints",
+                "1",
+            ]
+        )
+        _apply_mechanism_gate(args)
+        self.assertEqual(args.start_article, 0)
+        self.assertEqual(args.n_articles, 1)
+        self.assertEqual(args.layers, "18")
+        self.assertEqual(args.kv_heads, "all")
+        self.assertEqual(args.seeds, (0, 1, 2))
+        self.assertEqual(args.budgets, (4, 8, 16))
+        self.assertEqual(args.candidate_pool_size, 32)
+        self.assertEqual(args.lookahead_checkpoints, (2, 6, 14))
+        self.assertTrue(args.two_step_lookahead_audit)
+        self.assertFalse(args.vp_routing)
+        self.assertFalse(args.vp_joint_budget)
 
     def test_early_hybrid_gate_freezes_smoke_protocol(self):
         args = build_parser().parse_args(

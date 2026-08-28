@@ -30,6 +30,7 @@ from compaction.analysis.output_greedy import (
     build_hybrid_summary,
     build_mass_selector_gap_summary,
     build_output_greedy_paired_summary,
+    build_two_step_lookahead_summary,
     build_vp_routing_summary,
     run_output_greedy_audit,
     tensor_digest,
@@ -68,6 +69,7 @@ from scripts.run_multi_budget_kv import (
 
 DEFAULT_BUDGETS = (4, 8, 16, 32)
 DEFAULT_SEEDS = (0, 1, 2)
+DEFAULT_LOOKAHEAD_CHECKPOINTS = (2, 6, 14)
 OUTPUT_FILES = {
     "candidate_records.csv",
     "candidate_records.jsonl",
@@ -75,6 +77,12 @@ OUTPUT_FILES = {
     "mass_refit_candidate_records.jsonl",
     "vp_candidate_records.csv",
     "vp_candidate_records.jsonl",
+    "lookahead_records.csv",
+    "lookahead_records.jsonl",
+    "lookahead_candidate_records.csv",
+    "lookahead_candidate_records.jsonl",
+    "lookahead_summary.csv",
+    "lookahead_summary.jsonl",
     "selector_timing_records.csv",
     "selector_timing_records.jsonl",
     "trajectory_records.csv",
@@ -151,6 +159,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--queries-per-kv-head", type=int, default=2048)
     parser.add_argument("--budgets", type=_comma_ints, default=DEFAULT_BUDGETS)
     parser.add_argument("--candidate-pool-size", type=int, default=32)
+    parser.add_argument(
+        "--two-step-lookahead-audit",
+        action="store_true",
+        help=(
+            "Audit frozen Output-Greedy prefixes with a dynamic Top-k by "
+            "Top-k conditional two-step AM oracle."
+        ),
+    )
+    parser.add_argument(
+        "--lookahead-checkpoints",
+        type=_comma_ints,
+        default=DEFAULT_LOOKAHEAD_CHECKPOINTS,
+        help="Comma-separated frozen prefix sizes for the two-step audit.",
+    )
     parser.add_argument(
         "--post-refit-mass-greedy",
         action="store_true",
@@ -289,6 +311,15 @@ def build_parser() -> argparse.ArgumentParser:
             "Mass-OMP versus Frozen-VP with six-budget joint LS fitting."
         ),
     )
+    gate_group.add_argument(
+        "--two-step-lookahead-gate",
+        action="store_true",
+        help=(
+            "Freeze the article-0/layer-18/all-heads, three-seed, "
+            "Q-fit-2048, checkpoints 2,6,14, dynamic Top-32 squared "
+            "two-step lookahead audit."
+        ),
+    )
     parser.add_argument("--verbose-queries", action="store_true")
     return parser
 
@@ -300,6 +331,7 @@ def _apply_mechanism_gate(args: argparse.Namespace) -> None:
         and not args.mass_selector_gap_gate
         and not args.vp_routing_gate
         and not args.vp_joint_budget_gate
+        and not args.two_step_lookahead_gate
     ):
         return
     args.start_article = 0
@@ -317,6 +349,8 @@ def _apply_mechanism_gate(args: argparse.Namespace) -> None:
     args.post_refit_mass_greedy = bool(args.mass_selector_gap_gate)
     args.vp_routing = bool(args.vp_routing_gate)
     args.vp_joint_budget = bool(args.vp_joint_budget_gate)
+    args.two_step_lookahead_audit = bool(args.two_step_lookahead_gate)
+    args.lookahead_checkpoints = DEFAULT_LOOKAHEAD_CHECKPOINTS
     if args.vp_joint_budget_gate:
         args.budgets = (2, 4, 6, 8, 12, 16)
         args.hybrid_cutoffs = ()
@@ -329,7 +363,11 @@ def _apply_mechanism_gate(args: argparse.Namespace) -> None:
     elif args.early_hybrid_gate:
         args.budgets = (4, 8, 16)
         args.hybrid_cutoffs = (2, 4, 8)
-    elif args.mass_selector_gap_gate or args.vp_routing_gate:
+    elif (
+        args.mass_selector_gap_gate
+        or args.vp_routing_gate
+        or args.two_step_lookahead_gate
+    ):
         args.budgets = (4, 8, 16)
         args.hybrid_cutoffs = ()
     else:
@@ -355,6 +393,25 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("budgets must be strictly increasing and larger than one")
     if args.candidate_pool_size <= 0:
         raise ValueError("candidate-pool-size must be positive")
+    lookahead_checkpoints = tuple(
+        int(value) for value in args.lookahead_checkpoints
+    )
+    if any(
+        left >= right
+        for left, right in zip(
+            lookahead_checkpoints, lookahead_checkpoints[1:]
+        )
+    ):
+        raise ValueError("lookahead-checkpoints must be strictly increasing")
+    if args.two_step_lookahead_audit:
+        if not lookahead_checkpoints or lookahead_checkpoints[0] < 1:
+            raise ValueError(
+                "lookahead-checkpoints must be non-empty and positive"
+            )
+        if lookahead_checkpoints[-1] + 2 > budgets[-1]:
+            raise ValueError(
+                "lookahead checkpoints must leave room for two Keys"
+            )
     hybrid_cutoffs = tuple(int(value) for value in args.hybrid_cutoffs)
     if any(
         left >= right
@@ -443,10 +500,15 @@ def _validate_args(args: argparse.Namespace) -> None:
             "joint-eval-budgets require --joint-value-transition-audit"
         )
     if args.vp_joint_budget:
-        if args.post_refit_mass_greedy or args.vp_routing or hybrid_cutoffs:
+        if (
+            args.post_refit_mass_greedy
+            or args.vp_routing
+            or args.two_step_lookahead_audit
+            or hybrid_cutoffs
+        ):
             raise ValueError(
                 "vp-joint-budget cannot enable PRM, fixed-budget VP audit, "
-                "or Hybrid trajectories"
+                "two-step lookahead, or Hybrid trajectories"
             )
 
 
@@ -1344,6 +1406,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.post_refit_mass_greedy
         ),
         include_vp_routing=bool(args.vp_routing),
+        include_two_step_lookahead=bool(args.two_step_lookahead_audit),
+        lookahead_checkpoints=tuple(args.lookahead_checkpoints),
         hybrid_cutoffs=tuple(args.hybrid_cutoffs),
         near_tie_relative_tolerance=args.near_tie_relative_tolerance,
     )
@@ -1381,6 +1445,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     candidate_records: List[Dict] = []
     mass_refit_candidate_records: List[Dict] = []
     vp_candidate_records: List[Dict] = []
+    lookahead_records: List[Dict] = []
+    lookahead_candidate_records: List[Dict] = []
     selector_timing_records: List[Dict] = []
     trajectory_records: List[Dict] = []
     support_overlap: List[Dict] = []
@@ -1599,6 +1665,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 {**row, **provenance}
                                 for row in result.vp_candidate_records
                             )
+                            lookahead_records.extend(
+                                {**row, **provenance}
+                                for row in result.lookahead_records
+                            )
+                            lookahead_candidate_records.extend(
+                                {**row, **provenance}
+                                for row in result.lookahead_candidate_records
+                            )
                             selector_timing_records.extend(
                                 {**row, **provenance}
                                 for row in result.selector_timing_records
@@ -1710,6 +1784,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         vp_candidate_records,
         selector_timing_records,
     )
+    lookahead_summary = build_two_step_lookahead_summary(
+        lookahead_records
+    )
     selector_joint_summary = build_selector_joint_summary(
         joint_objective_records
     )
@@ -1728,6 +1805,104 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.seeds,
         args.candidate_pool_size,
     )
+    lookahead_execution = None
+    if config.include_two_step_lookahead:
+        expected_unit_count = (
+            len(articles)
+            * len(selected_layers)
+            * len(selected_heads)
+            * len(args.seeds)
+        )
+        expected_record_count = expected_unit_count * len(
+            config.lookahead_checkpoints
+        )
+        observed_units = {
+            (
+                row.get("sample_id"),
+                row.get("dataset_index"),
+                row.get("layer_id"),
+                row.get("kv_head_id"),
+                row.get("fit_seed"),
+            )
+            for row in lookahead_records
+        }
+        observed_unit_checkpoints = {
+            (
+                row.get("sample_id"),
+                row.get("dataset_index"),
+                row.get("layer_id"),
+                row.get("kv_head_id"),
+                row.get("fit_seed"),
+                int(row["checkpoint"]),
+            )
+            for row in lookahead_records
+        }
+        observed_checkpoints = {
+            int(row["checkpoint"]) for row in lookahead_records
+        }
+        recorded_outer_count = sum(
+            int(row["outer_candidate_count"]) for row in lookahead_records
+        )
+        recorded_second_order_count = sum(
+            int(row["second_order_refit_count"])
+            for row in lookahead_records
+        )
+        candidate_second_order_count = sum(
+            int(row["conditional_inner_candidate_count"])
+            for row in lookahead_candidate_records
+        )
+        complete = (
+            len(failures) == 0
+            and len(observed_units) == expected_unit_count
+            and len(lookahead_records) == expected_record_count
+            and len(observed_unit_checkpoints) == expected_record_count
+            and observed_checkpoints == set(config.lookahead_checkpoints)
+            and len(lookahead_candidate_records) == recorded_outer_count
+            and candidate_second_order_count == recorded_second_order_count
+        )
+        lookahead_execution = {
+            "status": "complete" if complete else "incomplete",
+            "execution_complete": complete,
+            "scientific_pass_fail_applied": False,
+            "candidate_pool_size": config.candidate_pool_size,
+            "checkpoints": list(config.lookahead_checkpoints),
+            "endpoint_budgets": [
+                checkpoint + 2
+                for checkpoint in config.lookahead_checkpoints
+            ],
+            "expected_unit_count": expected_unit_count,
+            "observed_unit_count": len(observed_units),
+            "expected_record_count": expected_record_count,
+            "observed_record_count": len(lookahead_records),
+            "observed_unique_unit_checkpoint_count": len(
+                observed_unit_checkpoints
+            ),
+            "outer_candidate_record_count": len(
+                lookahead_candidate_records
+            ),
+            "recorded_outer_candidate_count": recorded_outer_count,
+            "recorded_second_order_refit_count": (
+                recorded_second_order_count
+            ),
+            "candidate_implied_second_order_refit_count": (
+                candidate_second_order_count
+            ),
+            "summary_record_count": len(lookahead_summary),
+        }
+        if args.two_step_lookahead_gate:
+            gate_summary.update(
+                {
+                    "experiment": "two_step_am_lookahead_top32",
+                    "conclusion": (
+                        "two_step_lookahead_execution_complete"
+                        if complete
+                        else "two_step_lookahead_execution_incomplete"
+                    ),
+                    "execution_complete": complete,
+                    "scientific_pass_fail_applied": False,
+                }
+            )
+    gate_summary["two_step_lookahead_gate"] = lookahead_execution
     early_hybrid_gate = None
     if {2, 4, 8}.issubset(set(config.hybrid_cutoffs)):
         observed_unit_count = len(
@@ -1886,6 +2061,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output_dir / "vp_candidate_records.jsonl", vp_candidate_records
         )
         _write_csv(output_dir / "vp_candidate_records.csv", vp_candidate_records)
+        if config.include_two_step_lookahead:
+            _write_jsonl(
+                output_dir / "lookahead_records.jsonl", lookahead_records
+            )
+            _write_csv(
+                output_dir / "lookahead_records.csv", lookahead_records
+            )
+            _write_jsonl(
+                output_dir / "lookahead_candidate_records.jsonl",
+                lookahead_candidate_records,
+            )
+            _write_csv(
+                output_dir / "lookahead_candidate_records.csv",
+                lookahead_candidate_records,
+            )
+            _write_jsonl(
+                output_dir / "lookahead_summary.jsonl", lookahead_summary
+            )
+            _write_csv(
+                output_dir / "lookahead_summary.csv", lookahead_summary
+            )
         _write_jsonl(
             output_dir / "selector_timing_records.jsonl",
             selector_timing_records,
@@ -1980,15 +2176,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     run_config = {
         "experiment": (
-            "fixed_budget_vp_routing"
-            if config.include_vp_routing
+            "two_step_am_lookahead_topk"
+            if config.include_two_step_lookahead
             else (
-                "mass_selector_gap_decomposition"
-                if config.include_post_refit_mass_greedy
+                "fixed_budget_vp_routing"
+                if config.include_vp_routing
                 else (
-                    "mass_omp_vs_output_greedy_early_hybrid"
-                    if config.hybrid_cutoffs
-                    else "mass_omp_vs_output_greedy"
+                    "mass_selector_gap_decomposition"
+                    if config.include_post_refit_mass_greedy
+                    else (
+                        "mass_omp_vs_output_greedy_early_hybrid"
+                        if config.hybrid_cutoffs
+                        else "mass_omp_vs_output_greedy"
+                    )
                 )
             )
         ),
@@ -2022,6 +2222,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config.include_post_refit_mass_greedy
         ),
         "include_vp_routing": bool(config.include_vp_routing),
+        "include_two_step_lookahead": bool(
+            config.include_two_step_lookahead
+        ),
+        "lookahead_checkpoints": list(config.lookahead_checkpoints),
+        "lookahead_endpoint_budgets": [
+            checkpoint + 2 for checkpoint in config.lookahead_checkpoints
+        ],
+        "lookahead_oracle_scope": (
+            "dynamic_mass_screened_topk_squared"
+            if config.include_two_step_lookahead
+            else None
+        ),
         "vp_candidate_beta_mode": (
             "frozen_old_plus_scalar_mass_residual_lstsq_clamp"
             if config.include_vp_routing
@@ -2099,6 +2311,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"candidate_records={len(candidate_records)} "
             f"mass_refit_candidate_records={len(mass_refit_candidate_records)} "
             f"vp_candidate_records={len(vp_candidate_records)} "
+            f"lookahead_records={len(lookahead_records)} "
+            f"lookahead_candidate_records={len(lookahead_candidate_records)} "
+            f"lookahead_summary={len(lookahead_summary)} "
             f"selector_timing_records={len(selector_timing_records)} "
             f"trajectory_records={len(trajectory_records)} "
             f"hybrid_summary={len(hybrid_summary)} "

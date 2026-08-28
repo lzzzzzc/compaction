@@ -15,6 +15,10 @@ Optional fixed-budget VP trajectories freeze old beta while scoring each
 candidate, fit only one new scalar mass weight, and select by either frozen
 routing variable projection or exact softmax-rerouted Value projection.  The
 chosen support is fully refitted once before the next greedy step.
+
+Optional two-step lookahead audits leave the canonical Output-Greedy order
+unchanged.  At registered prefixes they recompute a conditional mass-screened
+candidate pool after every complete beta/softmax/Value support refit.
 """
 
 from __future__ import annotations
@@ -61,6 +65,8 @@ class OutputGreedyConfig:
     hybrid_cutoffs: Tuple[int, ...] = ()
     near_tie_relative_tolerance: float = 1e-6
     epsilon: float = 1e-12
+    include_two_step_lookahead: bool = False
+    lookahead_checkpoints: Tuple[int, ...] = (2, 6, 14)
 
     def __post_init__(self) -> None:
         budgets = tuple(int(value) for value in self.budgets)
@@ -82,8 +88,30 @@ class OutputGreedyConfig:
             raise ValueError(
                 "hybrid_cutoffs must lie in [2, maximum budget]"
             )
+        lookahead_checkpoints = tuple(
+            int(value) for value in self.lookahead_checkpoints
+        )
+        if any(
+            left >= right
+            for left, right in zip(
+                lookahead_checkpoints, lookahead_checkpoints[1:]
+            )
+        ):
+            raise ValueError("lookahead_checkpoints must be strictly increasing")
+        if self.include_two_step_lookahead:
+            if not lookahead_checkpoints or lookahead_checkpoints[0] < 1:
+                raise ValueError(
+                    "lookahead_checkpoints must be non-empty and positive"
+                )
+            if lookahead_checkpoints[-1] + 2 > budgets[-1]:
+                raise ValueError(
+                    "every lookahead checkpoint must leave room for two Keys"
+                )
         object.__setattr__(self, "budgets", budgets)
         object.__setattr__(self, "hybrid_cutoffs", hybrid_cutoffs)
+        object.__setattr__(
+            self, "lookahead_checkpoints", lookahead_checkpoints
+        )
 
     @property
     def output_method_id(self) -> str:
@@ -177,6 +205,8 @@ class OutputGreedyResult:
     diagnostics: Dict
     orders: Dict[str, Tuple[int, ...]]
     states: Dict[Tuple[str, int], _SupportFit] = field(repr=False)
+    lookahead_records: List[Dict]
+    lookahead_candidate_records: List[Dict]
 
 
 @dataclass
@@ -1630,6 +1660,359 @@ def _output_greedy_order(
     return tuple(support), records
 
 
+def _resolve_support_fit_choice(
+    candidates: Sequence[int],
+    fits: Mapping[int, _SupportFit],
+    target_output: torch.Tensor,
+    config: OutputGreedyConfig,
+) -> Tuple[int, Dict[int, int], Dict[int, float], bool, bool]:
+    """Resolve an output-loss choice with Output-Greedy's FP64 tie guard."""
+
+    if not candidates:
+        raise ValueError("support-fit choice requires at least one candidate")
+    losses = [
+        float(fits[int(candidate)].fit_relative_sse)
+        for candidate in candidates
+    ]
+    order = sorted(
+        range(len(candidates)),
+        key=lambda position: (losses[position], int(candidates[position])),
+    )
+    best_position = order[0]
+    second_position = order[1] if len(order) > 1 else order[0]
+    absolute_margin = max(
+        0.0, losses[second_position] - losses[best_position]
+    )
+    relative_margin = absolute_margin / max(
+        abs(losses[best_position]), config.epsilon
+    )
+    near_tie = len(order) > 1 and (
+        relative_margin < config.near_tie_relative_tolerance
+    )
+    fp64_losses: Dict[int, float] = {}
+    chosen_position = best_position
+    if near_tie:
+        for position in (best_position, second_position):
+            candidate = int(candidates[position])
+            fp64_losses[position] = _fp64_value_loss(
+                fits[candidate].design,
+                target_output,
+                config.epsilon,
+            )
+        fp64_best = fp64_losses[best_position]
+        fp64_second = fp64_losses[second_position]
+        fp64_relative_gap = abs(fp64_second - fp64_best) / max(
+            min(abs(fp64_best), abs(fp64_second)), config.epsilon
+        )
+        if fp64_relative_gap <= config.near_tie_relative_tolerance:
+            chosen_position = min(
+                (best_position, second_position),
+                key=lambda position: int(candidates[position]),
+            )
+        else:
+            chosen_position = min(
+                (best_position, second_position),
+                key=lambda position: (
+                    fp64_losses[position],
+                    int(candidates[position]),
+                ),
+            )
+    ranks = {
+        position: rank for rank, position in enumerate(order, start=1)
+    }
+    return (
+        chosen_position,
+        ranks,
+        fp64_losses,
+        bool(near_tie),
+        chosen_position != best_position,
+    )
+
+
+def _mass_candidates_from_fit(
+    dictionary: torch.Tensor,
+    target_mass: torch.Tensor,
+    fit: _SupportFit,
+    pool_size: int,
+) -> Tuple[List[int], torch.Tensor]:
+    """Recompute a dynamic mass-residual screen after a complete support fit."""
+
+    index = torch.tensor(
+        fit.indices, dtype=torch.long, device=dictionary.device
+    )
+    compact_mass = dictionary.index_select(1, index) @ fit.weights.float()
+    scores = dictionary.T @ (target_mass - compact_mass)
+    return _stable_mass_candidates(
+        scores, fit.indices, pool_size
+    ), scores
+
+
+def _run_two_step_lookahead_audit(
+    dictionary: torch.Tensor,
+    target_mass: torch.Tensor,
+    target_output: torch.Tensor,
+    problem: OutputGreedyProblem,
+    output_order: Sequence[int],
+    omp: OMPCompaction,
+    config: OutputGreedyConfig,
+    progress: Optional[ProgressCallback],
+) -> Tuple[List[Dict], List[Dict], Dict]:
+    """Audit frozen Output-Greedy prefixes with a conditional Top-k oracle."""
+
+    records: List[Dict] = []
+    candidate_records: List[Dict] = []
+    pending_test: List[Tuple[Dict, _SupportFit, _SupportFit]] = []
+    outer_evaluation_count = 0
+    second_order_refit_count = 0
+    fp64_near_tie_count = 0
+
+    for checkpoint in config.lookahead_checkpoints:
+        support = tuple(int(value) for value in output_order[:checkpoint])
+        current = _fit_support(
+            dictionary,
+            target_mass,
+            target_output,
+            support,
+            omp,
+            config.epsilon,
+        )
+        outer_candidates, outer_scores = _mass_candidates_from_fit(
+            dictionary,
+            target_mass,
+            current,
+            config.candidate_pool_size,
+        )
+        if not outer_candidates:
+            raise RuntimeError("two-step lookahead has no outer candidates")
+
+        immediate_fits = {
+            candidate: _fit_support(
+                dictionary,
+                target_mass,
+                target_output,
+                (*support, candidate),
+                omp,
+                config.epsilon,
+            )
+            for candidate in outer_candidates
+        }
+        outer_evaluation_count += len(outer_candidates)
+        (
+            greedy_position,
+            immediate_ranks,
+            immediate_fp64,
+            immediate_near_tie,
+            immediate_fp64_flipped,
+        ) = _resolve_support_fit_choice(
+            outer_candidates, immediate_fits, target_output, config
+        )
+        fp64_near_tie_count += len(immediate_fp64)
+        greedy_key = int(outer_candidates[greedy_position])
+        if greedy_key != int(output_order[checkpoint]):
+            raise RuntimeError(
+                "lookahead immediate choice did not reproduce the frozen "
+                f"Output-Greedy order at checkpoint {checkpoint}"
+            )
+
+        best_future_fits: Dict[int, _SupportFit] = {}
+        best_completion_by_outer: Dict[int, int] = {}
+        inner_pool_size_by_outer: Dict[int, int] = {}
+        inner_near_tie_by_outer: Dict[int, bool] = {}
+        inner_fp64_flipped_by_outer: Dict[int, bool] = {}
+        inner_fp64_count_by_outer: Dict[int, int] = {}
+        for outer_candidate in outer_candidates:
+            outer_fit = immediate_fits[outer_candidate]
+            inner_candidates, _ = _mass_candidates_from_fit(
+                dictionary,
+                target_mass,
+                outer_fit,
+                config.candidate_pool_size,
+            )
+            if not inner_candidates:
+                raise RuntimeError(
+                    "two-step lookahead has no conditional inner candidates"
+                )
+            inner_fits = {
+                inner_candidate: _fit_support(
+                    dictionary,
+                    target_mass,
+                    target_output,
+                    (*support, outer_candidate, inner_candidate),
+                    omp,
+                    config.epsilon,
+                )
+                for inner_candidate in inner_candidates
+            }
+            second_order_refit_count += len(inner_candidates)
+            (
+                inner_position,
+                _,
+                inner_fp64,
+                inner_near_tie,
+                inner_fp64_flipped,
+            ) = _resolve_support_fit_choice(
+                inner_candidates, inner_fits, target_output, config
+            )
+            fp64_near_tie_count += len(inner_fp64)
+            completion = int(inner_candidates[inner_position])
+            best_completion_by_outer[outer_candidate] = completion
+            best_future_fits[outer_candidate] = inner_fits[completion]
+            inner_pool_size_by_outer[outer_candidate] = len(inner_candidates)
+            inner_near_tie_by_outer[outer_candidate] = inner_near_tie
+            inner_fp64_flipped_by_outer[outer_candidate] = inner_fp64_flipped
+            inner_fp64_count_by_outer[outer_candidate] = len(inner_fp64)
+
+        (
+            lookahead_position,
+            future_ranks,
+            future_fp64,
+            future_near_tie,
+            future_fp64_flipped,
+        ) = _resolve_support_fit_choice(
+            outer_candidates, best_future_fits, target_output, config
+        )
+        fp64_near_tie_count += len(future_fp64)
+        lookahead_key = int(outer_candidates[lookahead_position])
+        greedy_final = best_future_fits[greedy_key]
+        lookahead_final = best_future_fits[lookahead_key]
+        immediate_price = max(
+            0.0,
+            float(immediate_fits[lookahead_key].fit_relative_sse)
+            - float(immediate_fits[greedy_key].fit_relative_sse),
+        )
+        future_regret_fit = max(
+            0.0,
+            float(greedy_final.fit_relative_sse)
+            - float(lookahead_final.fit_relative_sse),
+        )
+        record = {
+            "checkpoint": int(checkpoint),
+            "endpoint_budget": int(checkpoint + 2),
+            "support_size_before": int(checkpoint),
+            "support_hash_before": support_digest(support),
+            "support_indices_before": ",".join(str(value) for value in support),
+            "greedy_key": greedy_key,
+            "lookahead_key": lookahead_key,
+            "greedy_completion_key": int(
+                best_completion_by_outer[greedy_key]
+            ),
+            "lookahead_completion_key": int(
+                best_completion_by_outer[lookahead_key]
+            ),
+            "switched": greedy_key != lookahead_key,
+            "greedy_immediate_loss_fit": float(
+                immediate_fits[greedy_key].fit_relative_sse
+            ),
+            "lookahead_immediate_loss_fit": float(
+                immediate_fits[lookahead_key].fit_relative_sse
+            ),
+            "immediate_price_fit": immediate_price,
+            "greedy_future_loss_fit": float(greedy_final.fit_relative_sse),
+            "lookahead_future_loss_fit": float(
+                lookahead_final.fit_relative_sse
+            ),
+            "future_regret_fit": future_regret_fit,
+            "greedy_future_loss_test": None,
+            "lookahead_future_loss_test": None,
+            "future_regret_test": None,
+            "outer_candidate_count": len(outer_candidates),
+            "second_order_refit_count": sum(
+                inner_pool_size_by_outer.values()
+            ),
+            "candidate_pool_requested": int(config.candidate_pool_size),
+            "immediate_near_tie": immediate_near_tie,
+            "immediate_fp64_flipped": immediate_fp64_flipped,
+            "future_near_tie": future_near_tie,
+            "future_fp64_flipped": future_fp64_flipped,
+            "selection_split": "q_fit",
+            "evaluation_split": "q_test",
+            "beta_refit_objective": "attention_mass_lstsq_clamp",
+            "routing": "exact_softmax_normalization",
+            "value_solver": "ordinary_lstsq",
+            "oracle_scope": "dynamic_mass_screened_topk_squared",
+            "qtest_refit": False,
+        }
+        records.append(record)
+        pending_test.append((record, greedy_final, lookahead_final))
+
+        for position, outer_candidate in enumerate(outer_candidates):
+            candidate_records.append(
+                {
+                    "checkpoint": int(checkpoint),
+                    "endpoint_budget": int(checkpoint + 2),
+                    "support_hash_before": support_digest(support),
+                    "outer_candidate_token_index": int(outer_candidate),
+                    "outer_candidate_mass_score": float(
+                        outer_scores[outer_candidate].item()
+                    ),
+                    "immediate_output_loss_fit": float(
+                        immediate_fits[outer_candidate].fit_relative_sse
+                    ),
+                    "immediate_output_rank": int(
+                        immediate_ranks[position]
+                    ),
+                    "best_completion_token_index": int(
+                        best_completion_by_outer[outer_candidate]
+                    ),
+                    "best_future_output_loss_fit": float(
+                        best_future_fits[outer_candidate].fit_relative_sse
+                    ),
+                    "future_output_rank": int(future_ranks[position]),
+                    "conditional_inner_candidate_count": int(
+                        inner_pool_size_by_outer[outer_candidate]
+                    ),
+                    "selected_by_greedy": outer_candidate == greedy_key,
+                    "selected_by_lookahead": (
+                        outer_candidate == lookahead_key
+                    ),
+                    "inner_near_tie": inner_near_tie_by_outer[
+                        outer_candidate
+                    ],
+                    "inner_fp64_flipped": inner_fp64_flipped_by_outer[
+                        outer_candidate
+                    ],
+                    "inner_fp64_evaluation_count": inner_fp64_count_by_outer[
+                        outer_candidate
+                    ],
+                    "conditional_candidate_screen_recomputed": True,
+                    "complete_beta_value_refit_per_second_order_support": True,
+                    "selection_split": "q_fit",
+                }
+            )
+        if progress is not None:
+            progress(
+                "Two-step lookahead audited "
+                f"checkpoint={checkpoint} endpoint={checkpoint + 2} "
+                f"greedy={greedy_key} lookahead={lookahead_key} "
+                f"regret_fit={future_regret_fit:.6g}"
+            )
+
+    # All lookahead choices are frozen before any held-out query is read.
+    for record, greedy_final, lookahead_final in pending_test:
+        greedy_test = _test_metrics(problem, greedy_final, config.epsilon)[
+            "l_output_test"
+        ]
+        lookahead_test = _test_metrics(
+            problem, lookahead_final, config.epsilon
+        )["l_output_test"]
+        record["greedy_future_loss_test"] = greedy_test
+        record["lookahead_future_loss_test"] = lookahead_test
+        record["future_regret_test"] = (
+            None
+            if greedy_test is None or lookahead_test is None
+            else float(greedy_test) - float(lookahead_test)
+        )
+
+    diagnostics = {
+        "lookahead_checkpoint_count": len(records),
+        "lookahead_outer_evaluation_count": outer_evaluation_count,
+        "lookahead_second_order_refit_count": second_order_refit_count,
+        "lookahead_fp64_near_tie_evaluation_count": fp64_near_tie_count,
+        "lookahead_qtest_read_after_all_qfit_choices_frozen": True,
+    }
+    return records, candidate_records, diagnostics
+
+
 def _test_metrics(
     problem: OutputGreedyProblem,
     fit: _SupportFit,
@@ -2193,6 +2576,30 @@ def run_output_greedy_audit(
         hybrid_orders[method_id] = hybrid_order
         hybrid_tail_records[method_id] = tail_records
 
+    lookahead_records: List[Dict] = []
+    lookahead_candidate_records: List[Dict] = []
+    lookahead_diagnostics: Dict = {}
+    if config.include_two_step_lookahead:
+        if progress is not None:
+            progress(
+                "auditing frozen Output-Greedy prefixes with two-step "
+                "lookahead"
+            )
+        (
+            lookahead_records,
+            lookahead_candidate_records,
+            lookahead_diagnostics,
+        ) = _run_two_step_lookahead_audit(
+            dictionary,
+            target_mass,
+            target_output,
+            problem,
+            output_order,
+            omp,
+            config,
+            progress,
+        )
+
     states: Dict[Tuple[str, int], _SupportFit] = {}
     method_records: List[Dict] = []
     method_specs = [
@@ -2400,6 +2807,12 @@ def run_output_greedy_audit(
     vp_candidate_records = [
         {**common, **row} for row in vp_candidate_records
     ]
+    lookahead_records = [
+        {**common, **row} for row in lookahead_records
+    ]
+    lookahead_candidate_records = [
+        {**common, **row} for row in lookahead_candidate_records
+    ]
     selector_timing_records = [
         {**common, **row} for row in selector_timing_records
     ]
@@ -2414,6 +2827,15 @@ def run_output_greedy_audit(
             else None
         ),
         "include_vp_routing": bool(config.include_vp_routing),
+        "include_two_step_lookahead": bool(
+            config.include_two_step_lookahead
+        ),
+        "lookahead_checkpoints": list(config.lookahead_checkpoints),
+        "lookahead_record_count": len(lookahead_records),
+        "lookahead_candidate_record_count": len(
+            lookahead_candidate_records
+        ),
+        **lookahead_diagnostics,
         "frozen_vp_method_id": (
             config.frozen_vp_method_id if config.include_vp_routing else None
         ),
@@ -2479,6 +2901,8 @@ def run_output_greedy_audit(
         candidate_records=candidate_records,
         mass_refit_candidate_records=mass_refit_candidate_records,
         vp_candidate_records=vp_candidate_records,
+        lookahead_records=lookahead_records,
+        lookahead_candidate_records=lookahead_candidate_records,
         selector_timing_records=selector_timing_records,
         trajectory_records=trajectory_records,
         support_overlap=overlap,
@@ -3624,6 +4048,151 @@ def build_hybrid_summary(
     return [*pair_rows, *seed_rows, *cell_rows]
 
 
+def build_two_step_lookahead_summary(
+    lookahead_records: Sequence[Mapping],
+) -> List[Dict]:
+    """Aggregate KV heads first, then matched seed/checkpoint units."""
+
+    if not lookahead_records:
+        return []
+    seed_unit_fields = (
+        "sample_id",
+        "dataset_index",
+        "layer_id",
+        "fit_seed",
+        "checkpoint",
+        "endpoint_budget",
+    )
+    seed_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(lookahead_records, seed_unit_fields).items(),
+        key=lambda item: str(item[0]),
+    ):
+        seed_rows.append(
+            {
+                "record_type": "seed_checkpoint_head_summary",
+                **{
+                    field: value
+                    for field, value in zip(seed_unit_fields, key)
+                },
+                "kv_head_count": len(rows),
+                "switch_count": sum(bool(row["switched"]) for row in rows),
+                "switch_rate": sum(bool(row["switched"]) for row in rows)
+                / len(rows),
+                "head_median_immediate_price_fit": _median(
+                    row.get("immediate_price_fit") for row in rows
+                ),
+                "head_median_future_regret_fit": _median(
+                    row.get("future_regret_fit") for row in rows
+                ),
+                "head_median_future_regret_test": _median(
+                    row.get("future_regret_test") for row in rows
+                ),
+            }
+        )
+
+    checkpoint_fields = (
+        "sample_id",
+        "dataset_index",
+        "layer_id",
+        "checkpoint",
+        "endpoint_budget",
+    )
+    checkpoint_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(seed_rows, checkpoint_fields).items(),
+        key=lambda item: str(item[0]),
+    ):
+        fit_values = [row["head_median_future_regret_fit"] for row in rows]
+        test_values = [row["head_median_future_regret_test"] for row in rows]
+        checkpoint_rows.append(
+            {
+                "record_type": "checkpoint_seed_summary",
+                **{
+                    field: value
+                    for field, value in zip(checkpoint_fields, key)
+                },
+                "seed_count": len(rows),
+                "mean_seed_head_switch_rate": sum(
+                    float(row["switch_rate"]) for row in rows
+                )
+                / len(rows),
+                "median_seed_head_median_immediate_price_fit": _median(
+                    row["head_median_immediate_price_fit"] for row in rows
+                ),
+                "median_seed_head_median_future_regret_fit": _median(
+                    fit_values
+                ),
+                "median_seed_head_median_future_regret_test": _median(
+                    test_values
+                ),
+                "positive_fit_seed_count": sum(
+                    value is not None and float(value) > 0
+                    for value in fit_values
+                ),
+                "positive_test_seed_count": sum(
+                    value is not None and float(value) > 0
+                    for value in test_values
+                ),
+                "negative_test_seed_count": sum(
+                    value is not None and float(value) < 0
+                    for value in test_values
+                ),
+            }
+        )
+
+    overall_fields = ("sample_id", "dataset_index", "layer_id")
+    overall_rows: List[Dict] = []
+    for key, rows in sorted(
+        _group_rows(seed_rows, overall_fields).items(),
+        key=lambda item: str(item[0]),
+    ):
+        fit_values = [row["head_median_future_regret_fit"] for row in rows]
+        test_values = [row["head_median_future_regret_test"] for row in rows]
+        immediate_values = [
+            row["head_median_immediate_price_fit"] for row in rows
+        ]
+        decision_count = sum(int(row["kv_head_count"]) for row in rows)
+        switch_count = sum(int(row["switch_count"]) for row in rows)
+        overall_rows.append(
+            {
+                "record_type": "overall_summary",
+                **{
+                    field: value
+                    for field, value in zip(overall_fields, key)
+                },
+                "matched_seed_checkpoint_count": len(rows),
+                "kv_head_decision_count": decision_count,
+                "switch_count": switch_count,
+                "switch_rate": switch_count / max(decision_count, 1),
+                "median_unit_immediate_price_fit": _median(immediate_values),
+                "median_unit_future_regret_fit": _median(fit_values),
+                "median_unit_future_regret_test": _median(test_values),
+                "positive_fit_unit_count": sum(
+                    value is not None and float(value) > 0
+                    for value in fit_values
+                ),
+                "zero_fit_unit_count": sum(
+                    value is not None and float(value) == 0
+                    for value in fit_values
+                ),
+                "positive_test_unit_count": sum(
+                    value is not None and float(value) > 0
+                    for value in test_values
+                ),
+                "negative_test_unit_count": sum(
+                    value is not None and float(value) < 0
+                    for value in test_values
+                ),
+                "zero_test_unit_count": sum(
+                    value is not None and float(value) == 0
+                    for value in test_values
+                ),
+            }
+        )
+    return [*seed_rows, *checkpoint_rows, *overall_rows]
+
+
 __all__ = [
     "FROZEN_VP_METHOD_NAME",
     "HYBRID_FULL_GAIN_MIN_RELATIVE",
@@ -3641,6 +4210,7 @@ __all__ = [
     "build_hybrid_summary",
     "build_mass_selector_gap_summary",
     "build_output_greedy_paired_summary",
+    "build_two_step_lookahead_summary",
     "build_vp_routing_summary",
     "run_output_greedy_audit",
     "select_mass_and_frozen_vp_orders",

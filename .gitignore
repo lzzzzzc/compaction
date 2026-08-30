@@ -5,3 +5,5 @@ __pycache__/
 .claude/
 data/reference_answers_cache/*ruler*
 data/longbenchv2_cache.jsonl
+.idea_spark_runs/
+*.txt

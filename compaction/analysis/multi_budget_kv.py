@@ -159,6 +159,8 @@ class MultiBudgetResult:
     test_records: List[Dict]
     diagnostics: Dict
     omp_checkpoints: Dict[int, Dict[str, object]]
+    value_factor_fit_records: List[Dict] = field(default_factory=list)
+    value_factor_test_records: List[Dict] = field(default_factory=list)
     shared_beta: Optional[torch.Tensor] = None
     m9_initial_beta_by_budget: Optional[Dict[int, torch.Tensor]] = None
     m9_beta_by_budget: Optional[Dict[int, torch.Tensor]] = None
@@ -1099,6 +1101,214 @@ def _test_records(
     return records
 
 
+def _value_factor_metrics(
+    independent_value: torch.Tensor,
+    shared_value: torch.Tensor,
+    independent_prediction: torch.Tensor,
+    shared_prediction: torch.Tensor,
+    target: torch.Tensor,
+    budget_tokens: int,
+    epsilon: float,
+    delta_output: Optional[torch.Tensor] = None,
+) -> Dict[str, object]:
+    """Return the exact scalar M3K--M7K quadratic/cross decomposition."""
+
+    independent64 = independent_prediction.double()
+    shared64 = shared_prediction.double()
+    target64 = target.double()
+    delta_value64 = shared_value.double() - independent_value.double()
+    delta_output64 = (
+        shared64 - independent64
+        if delta_output is None
+        else delta_output.double()
+    )
+    independent_residual64 = independent64 - target64
+    shared_residual64 = shared64 - target64
+
+    disagreement = float(delta_value64.square().sum().item())
+    independent_value_sq = float(independent_value.double().square().sum().item())
+    quadratic = float(delta_output64.square().sum().item())
+    cross = float(
+        (2.0 * (independent_residual64 * delta_output64).sum()).item()
+    )
+    independent_loss = float(independent_residual64.square().sum().item())
+    shared_loss = float(shared_residual64.square().sum().item())
+    tax = shared_loss - independent_loss
+    closure_error = tax - quadratic - cross
+    target_sse = float(target64.square().sum().item())
+    closure_scale = max(
+        target_sse, abs(tax), quadratic, abs(cross), float(epsilon)
+    )
+    sensitivity = 0.0 if disagreement == 0.0 else quadratic / disagreement
+    dg_product = disagreement * sensitivity
+    num_queries = int(target.shape[0])
+    return {
+        "value_disagreement_frobenius_squared": disagreement,
+        "value_disagreement_per_token": disagreement / int(budget_tokens),
+        "value_disagreement_relative_independent_value": disagreement
+        / (independent_value_sq + float(epsilon)),
+        "independent_value_frobenius_squared": independent_value_sq,
+        "functional_sensitivity": sensitivity,
+        "functional_sensitivity_per_query": sensitivity / max(num_queries, 1),
+        "quadratic_output_sse": quadratic,
+        "cross_output_sse": cross,
+        "tax_output_sse": tax,
+        "independent_output_sse": independent_loss,
+        "shared_output_sse": shared_loss,
+        "target_output_sse": target_sse,
+        "tax_relative_target": tax / (target_sse + float(epsilon)),
+        "quadratic_relative_target": quadratic / (target_sse + float(epsilon)),
+        "cross_relative_target": cross / (target_sse + float(epsilon)),
+        "decomposition_closure_error_sse": closure_error,
+        "decomposition_closure_error_relative": abs(closure_error)
+        / closure_scale,
+        "dg_product_sse": dg_product,
+        "dg_closure_error_sse": quadratic - dg_product,
+        "cross_to_quadratic_ratio": abs(cross)
+        / (quadratic + float(epsilon)),
+        "num_queries": num_queries,
+        "all_metrics_finite": all(
+            math.isfinite(value)
+            for value in (
+                disagreement,
+                independent_value_sq,
+                sensitivity,
+                quadratic,
+                cross,
+                tax,
+                independent_loss,
+                shared_loss,
+                target_sse,
+                closure_error,
+            )
+        ),
+    }
+
+
+def _validate_value_factor_pair(
+    independent: MultiBudgetCache,
+    shared: MultiBudgetCache,
+) -> None:
+    if independent.method_id != "M3K" or shared.method_id != "M7K":
+        raise ValueError("Value-factor audit requires an M3K/M7K cache pair")
+    if independent.budget_tokens != shared.budget_tokens:
+        raise ValueError("Value-factor audit cache budgets do not match")
+    if independent.indices != shared.indices or not torch.equal(
+        independent.keys, shared.keys
+    ):
+        raise ValueError("Value-factor audit requires identical M3K/M7K Keys")
+    if not torch.equal(independent.beta, shared.beta):
+        raise ValueError("Value-factor audit requires identical M3K/M7K beta")
+
+
+def _value_factor_fit_records(
+    problem: MultiBudgetProblem,
+    caches: Mapping[Tuple[str, int], MultiBudgetCache],
+    designs: Mapping[int, torch.Tensor],
+    y_fit: torch.Tensor,
+    config: MultiBudgetConfig,
+) -> List[Dict]:
+    records: List[Dict] = []
+    for budget_index, (budget, ratio) in enumerate(
+        zip(config.budgets, config.budget_ratios)
+    ):
+        independent = caches[("M3K", budget)]
+        shared = caches[("M7K", budget)]
+        _validate_value_factor_pair(independent, shared)
+        design = designs[budget]
+        independent_prediction = design @ independent.values
+        shared_prediction = design @ shared.values
+        delta_output = design @ (shared.values - independent.values)
+        metrics = _value_factor_metrics(
+            independent.values,
+            shared.values,
+            independent_prediction,
+            shared_prediction,
+            y_fit,
+            budget,
+            config.epsilon,
+            delta_output,
+        )
+        records.append(
+            {
+                "sample_id": problem.sample_id,
+                "layer_id": problem.layer_id,
+                "kv_head_id": problem.kv_head_id,
+                "split": "q_fit",
+                "budget_index": budget_index,
+                "budget_ratio": ratio,
+                "budget_tokens": budget,
+                "joint_budget_weight": float(config.budget_weights[budget_index]),
+                "joint_objective": "weighted_raw_sse_sum",
+                "independent_method_id": "M3K",
+                "shared_method_id": "M7K",
+                "routing_source": "per_budget_omp_beta_fixed",
+                "value_solver": "production_fp32_lstsq",
+                "delta_output_source": "compact_design_times_fp32_value_delta",
+                **metrics,
+            }
+        )
+    return records
+
+
+def _value_factor_test_records(
+    problem: MultiBudgetProblem,
+    caches: Mapping[Tuple[str, int], MultiBudgetCache],
+    config: MultiBudgetConfig,
+) -> List[Dict]:
+    records: List[Dict] = []
+    for budget_index, (budget, ratio) in enumerate(
+        zip(config.budgets, config.budget_ratios)
+    ):
+        independent = caches[("M3K", budget)]
+        shared = caches[("M7K", budget)]
+        _validate_value_factor_pair(independent, shared)
+        for group in problem.test_query_groups:
+            for local_head, query_head_id in enumerate(group.query_head_indices):
+                queries = group.queries[local_head]
+                target = teacher_output(queries, problem.full_k, problem.full_v)
+                design = compact_design(queries, independent.keys, independent.beta)
+                independent_prediction = design @ independent.values
+                shared_prediction = design @ shared.values
+                delta_output = design @ (shared.values - independent.values)
+                records.append(
+                    {
+                        "sample_id": problem.sample_id,
+                        "question_id": group.question_id,
+                        "layer_id": problem.layer_id,
+                        "kv_head_id": problem.kv_head_id,
+                        "query_head_id": int(query_head_id),
+                        "split": "q_test",
+                        "budget_index": budget_index,
+                        "budget_ratio": ratio,
+                        "budget_tokens": budget,
+                        "joint_budget_weight": float(
+                            config.budget_weights[budget_index]
+                        ),
+                        "joint_objective": "weighted_raw_sse_sum_qfit_only",
+                        "independent_method_id": "M3K",
+                        "shared_method_id": "M7K",
+                        "routing_source": "per_budget_omp_beta_fixed",
+                        "value_solver": "production_fp32_lstsq_frozen_after_qfit",
+                        "delta_output_source": (
+                            "compact_design_times_fp32_value_delta"
+                        ),
+                        "heldout_after_qfit_frozen": True,
+                        **_value_factor_metrics(
+                            independent.values,
+                            shared.values,
+                            independent_prediction,
+                            shared_prediction,
+                            target,
+                            budget,
+                            config.epsilon,
+                            delta_output,
+                        ),
+                    }
+                )
+    return records
+
+
 def run_multi_budget_experiment(
     problem: MultiBudgetProblem,
     omp: OMPCompaction,
@@ -1107,6 +1317,7 @@ def run_multi_budget_experiment(
     progress: Optional[Callable[[str], None]] = None,
     m9_config: Optional[M9Config] = None,
     value_minimax_config: Optional[ValueMinimaxConfig] = None,
+    value_factor_audit: bool = False,
 ) -> MultiBudgetResult:
     """Fit multi-budget methods without allowing held-out queries into fitting."""
 
@@ -1116,6 +1327,12 @@ def run_multi_budget_experiment(
 
     requested = _normalize_method_ids(method_ids)
     requested_set = set(requested)
+    if value_factor_audit and not {"M3K", "M7K"}.issubset(requested_set):
+        raise ValueError("Value-factor audit requires methods M3K and M7K")
+    if value_factor_audit and len(
+        {round(float(weight), 15) for weight in config.budget_weights}
+    ) != 1:
+        raise ValueError("Value-factor audit requires equal budget weights")
     if config.budgets[-1] > problem.full_k.shape[0]:
         raise ValueError("maximum budget exceeds the FullKV token count")
     if problem.q_fit.shape[0] < config.budgets[-1]:
@@ -1336,6 +1553,17 @@ def run_multi_budget_experiment(
                 "joint_optimized_per_budget_beta",
                 "joint_value_joint_optimized_beta_prefix",
             )
+    value_factor_fit_records = (
+        _value_factor_fit_records(
+            problem,
+            caches,
+            per_budget_design,
+            y_fit,
+            config,
+        )
+        if value_factor_audit
+        else []
+    )
     report("evaluating fit and held-out records")
     fit_records = [
         _fit_record(
@@ -1359,6 +1587,11 @@ def run_multi_budget_experiment(
         for cache in caches.values()
         for row in _test_records(problem, cache, config.epsilon)
     ]
+    value_factor_test_records = (
+        _value_factor_test_records(problem, caches, config)
+        if value_factor_audit
+        else []
+    )
     diagnostics = {
         **shared_beta_diagnostics,
         "trajectory_prefix_is_exact_all": True,
@@ -1372,6 +1605,28 @@ def run_multi_budget_experiment(
         "beta_nnls_iters": int(omp.nnls_iters),
         "beta_nnls_lower_bound": omp.nnls_lower_bound,
         "beta_nnls_upper_bound": omp.nnls_upper_bound,
+        "value_factor_audit": bool(value_factor_audit),
+        "value_factor_equal_budget_weights": len(
+            {round(float(weight), 15) for weight in config.budget_weights}
+        )
+        == 1,
+        "value_factor_fit_record_count": len(value_factor_fit_records),
+        "value_factor_test_record_count": len(value_factor_test_records),
+        "value_factor_max_closure_error_relative": max(
+            (
+                float(row["decomposition_closure_error_relative"])
+                for row in (
+                    *value_factor_fit_records,
+                    *value_factor_test_records,
+                )
+            ),
+            default=0.0,
+        ),
+        "value_factor_scalar_records_only": all(
+            not isinstance(value, torch.Tensor)
+            for row in (*value_factor_fit_records, *value_factor_test_records)
+            for value in row.values()
+        ),
     }
     if needs_value_oracles:
         diagnostics.update(
@@ -1446,6 +1701,8 @@ def run_multi_budget_experiment(
         caches=caches,
         fit_records=fit_records,
         test_records=test_records,
+        value_factor_fit_records=value_factor_fit_records,
+        value_factor_test_records=value_factor_test_records,
         diagnostics=diagnostics,
         omp_checkpoints=checkpoint_records,
         shared_beta=shared_beta,

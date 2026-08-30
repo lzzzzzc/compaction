@@ -18,6 +18,7 @@ from compaction.analysis.multi_budget_kv import (
     DEFAULT_METHOD_IDS,
     M9Config,
     MultiBudgetConfig,
+    MultiBudgetCache,
     MultiBudgetProblem,
     TestQueryGroup,
     ValueMinimaxConfig,
@@ -27,10 +28,14 @@ from compaction.analysis.multi_budget_kv import (
     fit_value_oracles,
     run_multi_budget_experiment,
     teacher_lse,
+    _validate_value_factor_pair,
+    _value_factor_metrics,
 )
 from scripts.run_multi_budget_kv import (
     DEFAULT_MODEL_NAME,
     _build_gap_rows,
+    _build_value_factor_decision,
+    _build_value_factor_summary,
     _build_value_regret_summaries,
     _json_safe,
     _scalar_stats,
@@ -187,6 +192,141 @@ class MultiBudgetKVTest(unittest.TestCase):
             self.assertEqual(
                 cache.value_source, "joint_value_per_budget_beta_prefix"
             )
+
+    def test_value_factor_audit_decomposes_fit_and_test_as_scalars(self):
+        result = run_multi_budget_experiment(
+            self.problem,
+            self.omp,
+            self.config,
+            ("M3K", "M7K"),
+            value_factor_audit=True,
+        )
+        self.assertEqual(len(result.value_factor_fit_records), 3)
+        self.assertEqual(len(result.value_factor_test_records), 6)
+        for row in (
+            *result.value_factor_fit_records,
+            *result.value_factor_test_records,
+        ):
+            self.assertAlmostEqual(
+                row["tax_output_sse"],
+                row["quadratic_output_sse"] + row["cross_output_sse"],
+                places=6,
+            )
+            self.assertAlmostEqual(
+                row["quadratic_output_sse"], row["dg_product_sse"], places=6
+            )
+            self.assertLessEqual(
+                row["decomposition_closure_error_relative"], 1e-5
+            )
+            self.assertTrue(row["all_metrics_finite"])
+            self.assertFalse(
+                any(isinstance(value, torch.Tensor) for value in row.values())
+            )
+        indexed_fit = {
+            (row["method_id"], row["budget_index"]): row
+            for row in result.fit_records
+        }
+        for row in result.value_factor_fit_records:
+            budget_index = row["budget_index"]
+            expected = (
+                indexed_fit[("M7K", budget_index)]["fit_frobenius_squared"]
+                - indexed_fit[("M3K", budget_index)]["fit_frobenius_squared"]
+            )
+            self.assertAlmostEqual(row["tax_output_sse"], expected, places=6)
+        self.assertTrue(result.diagnostics["value_factor_scalar_records_only"])
+
+    def test_value_factor_metrics_keep_negative_test_cross_term(self):
+        metrics = _value_factor_metrics(
+            torch.tensor([[1.0]]),
+            torch.tensor([[0.0]]),
+            torch.tensor([[1.0]]),
+            torch.tensor([[0.0]]),
+            torch.tensor([[0.0]]),
+            budget_tokens=1,
+            epsilon=1e-12,
+        )
+        self.assertEqual(metrics["value_disagreement_frobenius_squared"], 1.0)
+        self.assertEqual(metrics["quadratic_output_sse"], 1.0)
+        self.assertEqual(metrics["cross_output_sse"], -2.0)
+        self.assertEqual(metrics["tax_output_sse"], -1.0)
+        self.assertEqual(metrics["functional_sensitivity"], 1.0)
+        self.assertEqual(metrics["decomposition_closure_error_sse"], 0.0)
+
+    def test_value_factor_metrics_handle_zero_disagreement_without_epsilon_bias(self):
+        value = torch.tensor([[1.0]])
+        prediction = torch.tensor([[0.5]])
+        metrics = _value_factor_metrics(
+            value,
+            value.clone(),
+            prediction,
+            prediction.clone(),
+            torch.tensor([[0.0]]),
+            budget_tokens=1,
+            epsilon=1e-12,
+        )
+        self.assertEqual(metrics["value_disagreement_frobenius_squared"], 0.0)
+        self.assertEqual(metrics["functional_sensitivity"], 0.0)
+        self.assertEqual(metrics["quadratic_output_sse"], 0.0)
+        self.assertEqual(metrics["tax_output_sse"], 0.0)
+
+    def test_value_factor_audit_requires_m3k_m7k_and_identical_routing(self):
+        with self.assertRaisesRegex(ValueError, "requires methods M3K and M7K"):
+            run_multi_budget_experiment(
+                self.problem,
+                self.omp,
+                self.config,
+                ("M3K",),
+                value_factor_audit=True,
+            )
+        independent = MultiBudgetCache(
+            "M3K", 0, 0.25, 2, [0, 1], self.full_k[:2],
+            torch.zeros(2), self.full_v[:2], "beta", "value"
+        )
+        shared = MultiBudgetCache(
+            "M7K", 0, 0.25, 2, [0, 1], self.full_k[:2],
+            torch.ones(2), self.full_v[:2], "beta", "value"
+        )
+        with self.assertRaisesRegex(ValueError, "identical M3K/M7K beta"):
+            _validate_value_factor_pair(independent, shared)
+
+    def test_value_factor_summary_and_decision_reproduce_qtest_gap(self):
+        result = run_multi_budget_experiment(
+            self.problem,
+            self.omp,
+            self.config,
+            ("M3K", "M7K"),
+            value_factor_audit=True,
+        )
+        fit_rows = [
+            {**row, "fit_seed": 0} for row in result.value_factor_fit_records
+        ]
+        test_factor_rows = [
+            {**row, "fit_seed": 0} for row in result.value_factor_test_records
+        ]
+        method_test_rows = [
+            {**row, "fit_seed": 0} for row in result.test_records
+        ]
+        summary, articles = _build_value_factor_summary(
+            fit_rows, test_factor_rows
+        )
+        self.assertTrue(summary)
+        self.assertEqual({row["split"] for row in summary}, {"q_fit", "q_test"})
+        self.assertEqual({row["record_level"] for row in articles}, {"article_layer"})
+        decision = _build_value_factor_decision(
+            fit_rows,
+            test_factor_rows,
+            method_test_rows,
+            articles,
+        )
+        self.assertTrue(decision["gates"]["closure_valid"])
+        self.assertTrue(decision["gates"]["qtest_pairs_complete"])
+        self.assertTrue(decision["gates"]["qtest_gap_reproduced"])
+        self.assertLessEqual(
+            decision["observed"][
+                "qtest_gap_reproduction_max_absolute_error"
+            ],
+            1e-6,
+        )
 
     def test_m3k_oracles_feed_normalized_sum_and_minimax_variants(self):
         result = run_multi_budget_experiment(
@@ -611,6 +751,43 @@ class MultiBudgetRunnerTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "requires --ridge 0"):
             _validate_args(args)
+
+    def test_cli_value_factor_audit_requires_m3k_and_m7k(self):
+        args = build_parser().parse_args(
+            [
+                "--methods",
+                "M3K,M7K",
+                "--value-factor-audit",
+                "--output-dir",
+                "logs/test",
+            ]
+        )
+        _validate_args(args)
+        self.assertTrue(args.value_factor_audit)
+        missing = build_parser().parse_args(
+            [
+                "--methods",
+                "M3K",
+                "--value-factor-audit",
+                "--output-dir",
+                "logs/test",
+            ]
+        )
+        with self.assertRaisesRegex(ValueError, "requires --methods M3K,M7K"):
+            _validate_args(missing)
+        unequal = build_parser().parse_args(
+            [
+                "--methods",
+                "M3K,M7K",
+                "--budget-weights",
+                "1,1,1,1,2",
+                "--value-factor-audit",
+                "--output-dir",
+                "logs/test",
+            ]
+        )
+        with self.assertRaisesRegex(ValueError, "requires equal budget weights"):
+            _validate_args(unequal)
 
     def test_representative1_selects_one_global_layer(self):
         self.assertEqual(_select_layers("representative1", [0, 3, 5, 8]), [5])

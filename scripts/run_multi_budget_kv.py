@@ -12,6 +12,7 @@ import random
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+from statistics import median
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -167,6 +168,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--value-minimax-max-iters", type=int, default=100)
     parser.add_argument("--value-minimax-relative-gap-tol", type=float, default=1e-5)
     parser.add_argument("--value-minimax-initial-step", type=float, default=1.0)
+    parser.add_argument(
+        "--value-factor-audit",
+        action="store_true",
+        help=(
+            "Emit scalar-only M3K--M7K Value-disagreement and functional-"
+            "sensitivity decompositions on Q_fit and Q_test."
+        ),
+    )
     parser.add_argument("--system-prompt", default=None)
     parser.add_argument("--max-model-len", type=int, default=None)
     parser.add_argument("--device", default=None)
@@ -453,6 +462,420 @@ def _distribution(values: Sequence[float]) -> Dict:
     }
 
 
+VALUE_FACTOR_SUMMARY_METRICS = (
+    "tax_output_sse",
+    "tax_relative_target",
+    "value_disagreement_frobenius_squared",
+    "value_disagreement_per_token",
+    "value_disagreement_relative_independent_value",
+    "functional_sensitivity",
+    "functional_sensitivity_per_query",
+    "quadratic_output_sse",
+    "cross_output_sse",
+    "decomposition_closure_error_relative",
+    "cross_to_quadratic_ratio",
+)
+
+
+def _linear_quantile(values: Sequence[float], probability: float) -> float:
+    ordered = sorted(float(value) for value in values)
+    if not ordered:
+        raise ValueError("quantile requires at least one value")
+    if len(ordered) == 1:
+        return ordered[0]
+    position = float(probability) * (len(ordered) - 1)
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return ordered[lower]
+    weight = position - lower
+    return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+
+
+def _bootstrap_median_ci(
+    values: Sequence[float],
+    *,
+    bootstrap_seed: int = 0,
+    bootstrap_replicates: int = 10_000,
+) -> Tuple[float, float]:
+    finite = [float(value) for value in values if math.isfinite(float(value))]
+    if not finite:
+        raise ValueError("bootstrap requires at least one finite value")
+    if len(finite) == 1:
+        return finite[0], finite[0]
+    generator = random.Random(int(bootstrap_seed))
+    bootstrapped = [
+        float(median(generator.choices(finite, k=len(finite))))
+        for _ in range(int(bootstrap_replicates))
+    ]
+    return (
+        _linear_quantile(bootstrapped, 0.025),
+        _linear_quantile(bootstrapped, 0.975),
+    )
+
+
+def _aggregate_value_factor_test_heads(
+    rows: Sequence[Mapping], epsilon: float = 1e-12
+) -> List[Dict]:
+    grouped: Dict[Tuple, List[Mapping]] = {}
+    keys = (
+        "sample_id",
+        "fit_seed",
+        "layer_id",
+        "kv_head_id",
+        "budget_index",
+        "budget_ratio",
+        "budget_tokens",
+    )
+    for row in rows:
+        grouped.setdefault(tuple(row[key] for key in keys), []).append(row)
+
+    result: List[Dict] = []
+    additive = (
+        "quadratic_output_sse",
+        "cross_output_sse",
+        "tax_output_sse",
+        "independent_output_sse",
+        "shared_output_sse",
+        "target_output_sse",
+        "num_queries",
+    )
+    repeated = (
+        "value_disagreement_frobenius_squared",
+        "value_disagreement_per_token",
+        "value_disagreement_relative_independent_value",
+        "independent_value_frobenius_squared",
+    )
+    for key, group in sorted(grouped.items()):
+        row = {name: value for name, value in zip(keys, key)}
+        row["split"] = "q_test"
+        for name in additive:
+            row[name] = sum(float(item[name]) for item in group)
+        for name in repeated:
+            values = [float(item[name]) for item in group]
+            row[name] = float(median(values))
+            if max(values) - min(values) > 1e-9 * max(1.0, abs(row[name])):
+                raise RuntimeError(
+                    f"Q-test Value-factor field {name} changed within one cache"
+                )
+        disagreement = float(row["value_disagreement_frobenius_squared"])
+        quadratic = float(row["quadratic_output_sse"])
+        cross = float(row["cross_output_sse"])
+        tax = float(row["tax_output_sse"])
+        target_sse = float(row["target_output_sse"])
+        num_queries = int(row["num_queries"])
+        sensitivity = 0.0 if disagreement == 0.0 else quadratic / disagreement
+        closure = tax - quadratic - cross
+        closure_scale = max(
+            target_sse, abs(tax), quadratic, abs(cross), float(epsilon)
+        )
+        row.update(
+            {
+                "functional_sensitivity": sensitivity,
+                "functional_sensitivity_per_query": sensitivity
+                / max(num_queries, 1),
+                "tax_relative_target": tax / (target_sse + epsilon),
+                "quadratic_relative_target": quadratic / (target_sse + epsilon),
+                "cross_relative_target": cross / (target_sse + epsilon),
+                "decomposition_closure_error_sse": closure,
+                "decomposition_closure_error_relative": abs(closure)
+                / closure_scale,
+                "cross_to_quadratic_ratio": abs(cross)
+                / (quadratic + epsilon),
+                "question_query_head_records": len(group),
+            }
+        )
+        result.append(row)
+    return result
+
+
+def _build_value_factor_summary(
+    fit_records: Sequence[Mapping],
+    test_records: Sequence[Mapping],
+) -> Tuple[List[Dict], List[Dict]]:
+    """Aggregate head medians to article/layer rows, then article bootstrap CIs."""
+
+    head_rows = [dict(row) for row in fit_records]
+    head_rows.extend(_aggregate_value_factor_test_heads(test_records))
+    group_keys = (
+        "sample_id",
+        "fit_seed",
+        "split",
+        "layer_id",
+        "budget_index",
+        "budget_ratio",
+        "budget_tokens",
+    )
+    grouped: Dict[Tuple, List[Mapping]] = {}
+    for row in head_rows:
+        grouped.setdefault(tuple(row[key] for key in group_keys), []).append(row)
+    article_seed_rows: List[Dict] = []
+    for key, rows in sorted(grouped.items()):
+        result = {name: value for name, value in zip(group_keys, key)}
+        result["record_level"] = "article_layer_seed"
+        result["kv_head_count"] = len(rows)
+        for metric in VALUE_FACTOR_SUMMARY_METRICS:
+            result[metric] = float(median(float(row[metric]) for row in rows))
+        article_seed_rows.append(result)
+
+    seed_group_keys = (
+        "sample_id",
+        "split",
+        "layer_id",
+        "budget_index",
+        "budget_ratio",
+        "budget_tokens",
+    )
+    seed_groups: Dict[Tuple, List[Mapping]] = {}
+    for row in article_seed_rows:
+        seed_groups.setdefault(
+            tuple(row[key] for key in seed_group_keys), []
+        ).append(row)
+    article_rows: List[Dict] = []
+    for key, rows in sorted(seed_groups.items()):
+        result = {name: value for name, value in zip(seed_group_keys, key)}
+        result["record_level"] = "article_layer"
+        result["fit_seed_count"] = len(rows)
+        result["kv_head_aggregation"] = "median"
+        result["seed_aggregation"] = "median"
+        for metric in VALUE_FACTOR_SUMMARY_METRICS:
+            result[metric] = float(median(float(row[metric]) for row in rows))
+        article_rows.append(result)
+
+    summary_groups: Dict[Tuple, List[Mapping]] = {}
+    for row in article_rows:
+        key = (
+            row["split"],
+            int(row["layer_id"]),
+            int(row["budget_index"]),
+            float(row["budget_ratio"]),
+        )
+        summary_groups.setdefault(key, []).append(row)
+    summary_rows: List[Dict] = []
+    for key, rows in sorted(summary_groups.items()):
+        for metric_index, metric in enumerate(VALUE_FACTOR_SUMMARY_METRICS):
+            values = [float(row[metric]) for row in rows]
+            ci_low, ci_high = _bootstrap_median_ci(
+                values,
+                bootstrap_seed=metric_index,
+            )
+            summary_rows.append(
+                {
+                    "record_level": "layer_budget",
+                    "split": key[0],
+                    "layer_id": key[1],
+                    "budget_index": key[2],
+                    "budget_ratio": key[3],
+                    "metric": metric,
+                    "article_count": len(values),
+                    "median": float(median(values)),
+                    "bootstrap_ci_low": ci_low,
+                    "bootstrap_ci_high": ci_high,
+                    "bootstrap_unit": "article",
+                    "bootstrap_replicates": 10_000,
+                }
+            )
+    return summary_rows, article_rows
+
+
+def _value_factor_qtest_reproduction_error(
+    factor_rows: Sequence[Mapping],
+    method_rows: Sequence[Mapping],
+) -> Tuple[bool, Optional[float]]:
+    keys = (
+        "sample_id",
+        "fit_seed",
+        "question_id",
+        "layer_id",
+        "kv_head_id",
+        "query_head_id",
+        "budget_index",
+    )
+    indexed = {
+        (*tuple(row[key] for key in keys), row["method_id"]): row
+        for row in method_rows
+        if row["method_id"] in {"M3K", "M7K"}
+    }
+    errors: List[float] = []
+    for row in factor_rows:
+        base_key = tuple(row[key] for key in keys)
+        independent = indexed.get((*base_key, "M3K"))
+        shared = indexed.get((*base_key, "M7K"))
+        if independent is None or shared is None:
+            return False, None
+        expected = float(shared["global_relative_frobenius_squared"]) - float(
+            independent["global_relative_frobenius_squared"]
+        )
+        errors.append(abs(float(row["tax_relative_target"]) - expected))
+    return bool(factor_rows), max(errors, default=None)
+
+
+def _build_value_factor_decision(
+    fit_records: Sequence[Mapping],
+    test_records: Sequence[Mapping],
+    method_test_records: Sequence[Mapping],
+    article_rows: Sequence[Mapping],
+) -> Dict:
+    closure_threshold = 1e-5
+    orthogonality_ratio_threshold = 1e-3
+    orthogonality_bad_fraction_threshold = 0.05
+    qtest_reproduction_threshold = 1e-6
+    all_records = [*fit_records, *test_records]
+    max_closure = max(
+        (
+            float(row["decomposition_closure_error_relative"])
+            for row in all_records
+        ),
+        default=0.0,
+    )
+    bad_fit = [
+        row
+        for row in fit_records
+        if float(row["cross_to_quadratic_ratio"])
+        > orthogonality_ratio_threshold
+    ]
+    bad_fraction = len(bad_fit) / max(len(fit_records), 1)
+    qtest_complete, qtest_max_error = _value_factor_qtest_reproduction_error(
+        test_records, method_test_records
+    )
+    fit_unit_keys = {
+        (
+            row["sample_id"],
+            row["fit_seed"],
+            row["layer_id"],
+            row["kv_head_id"],
+        )
+        for row in fit_records
+    }
+    fit_budget_indices = {int(row["budget_index"]) for row in fit_records}
+    expected_fit_records = len(fit_unit_keys) * len(fit_budget_indices)
+    expected_test_records = sum(
+        1 for row in method_test_records if row["method_id"] == "M3K"
+    )
+    gates = {
+        "records_present": bool(fit_records) and bool(test_records),
+        "fit_record_count_complete": len(fit_records) == expected_fit_records,
+        "test_record_count_complete": len(test_records) == expected_test_records,
+        "all_metrics_finite": all(
+            bool(row.get("all_metrics_finite", True)) for row in all_records
+        ),
+        "closure_valid": max_closure <= closure_threshold,
+        "qfit_orthogonality_valid": bad_fraction
+        < orthogonality_bad_fraction_threshold,
+        "qtest_pairs_complete": qtest_complete,
+        "qtest_gap_reproduced": qtest_max_error is not None
+        and qtest_max_error <= qtest_reproduction_threshold,
+    }
+
+    qfit_rows = [row for row in article_rows if row["split"] == "q_fit"]
+    layers = sorted({int(row["layer_id"]) for row in qfit_rows})
+    layer_decisions: List[Dict] = []
+    for layer_offset, layer_id in enumerate(layers):
+        layer_rows = [row for row in qfit_rows if int(row["layer_id"]) == layer_id]
+        budget_indices = sorted({int(row["budget_index"]) for row in layer_rows})
+        first_budget = budget_indices[0]
+        last_budget = budget_indices[-1]
+        by_sample_budget = {
+            (row["sample_id"], int(row["budget_index"])): row
+            for row in layer_rows
+        }
+        samples = sorted({row["sample_id"] for row in layer_rows})
+        d_differences: List[float] = []
+        g_differences: List[float] = []
+        for sample_id in samples:
+            first = by_sample_budget.get((sample_id, first_budget))
+            last = by_sample_budget.get((sample_id, last_budget))
+            if first is None or last is None:
+                continue
+            d_differences.append(
+                float(last["value_disagreement_relative_independent_value"])
+                - float(first["value_disagreement_relative_independent_value"])
+            )
+            g_differences.append(
+                float(last["functional_sensitivity"])
+                - float(first["functional_sensitivity"])
+            )
+        d_ci = _bootstrap_median_ci(
+            d_differences,
+            bootstrap_seed=10_000 + layer_offset * 2,
+        )
+        g_ci = _bootstrap_median_ci(
+            g_differences,
+            bootstrap_seed=10_001 + layer_offset * 2,
+        )
+        d_growth = d_ci[0] > 0.0
+        g_growth = g_ci[0] > 0.0
+        if d_growth and g_growth:
+            classification = "joint_growth"
+        elif d_growth and g_ci[0] <= 0.0 <= g_ci[1]:
+            classification = "value_disagreement_growth"
+        elif g_growth and d_ci[0] <= 0.0 <= d_ci[1]:
+            classification = "functional_sensitivity_growth"
+        else:
+            classification = "mixed_or_inconclusive"
+        layer_decisions.append(
+            {
+                "layer_id": layer_id,
+                "article_count": len(d_differences),
+                "from_budget_index": first_budget,
+                "to_budget_index": last_budget,
+                "value_disagreement_change_median": float(median(d_differences)),
+                "value_disagreement_change_ci_low": d_ci[0],
+                "value_disagreement_change_ci_high": d_ci[1],
+                "functional_sensitivity_change_median": float(
+                    median(g_differences)
+                ),
+                "functional_sensitivity_change_ci_low": g_ci[0],
+                "functional_sensitivity_change_ci_high": g_ci[1],
+                "classification": classification,
+            }
+        )
+    classifications = {row["classification"] for row in layer_decisions}
+    overall_classification = (
+        next(iter(classifications))
+        if len(classifications) == 1
+        and "mixed_or_inconclusive" not in classifications
+        else "mixed_or_inconclusive"
+    )
+    scientific_pass = all(gates.values())
+    return {
+        "status": "passed" if scientific_pass else "failed",
+        "scientific_pass": scientific_pass,
+        "classification": (
+            overall_classification if scientific_pass else "audit_invalid"
+        ),
+        "claim_boundary": (
+            "Descriptive fixed-OMP, per-budget-beta shared-Value mechanism audit; "
+            "not a causal, strict-Elastic, QA, perplexity, or decode claim."
+        ),
+        "gates": gates,
+        "thresholds": {
+            "closure_error_relative_max": closure_threshold,
+            "qfit_cross_to_quadratic_ratio": orthogonality_ratio_threshold,
+            "qfit_bad_unit_fraction_max_exclusive": (
+                orthogonality_bad_fraction_threshold
+            ),
+            "qtest_gap_reproduction_absolute_error_max": (
+                qtest_reproduction_threshold
+            ),
+        },
+        "observed": {
+            "fit_record_count": len(fit_records),
+            "expected_fit_record_count": expected_fit_records,
+            "test_record_count": len(test_records),
+            "expected_test_record_count": expected_test_records,
+            "maximum_closure_error_relative": max_closure,
+            "qfit_bad_orthogonality_count": len(bad_fit),
+            "qfit_bad_orthogonality_fraction": bad_fraction,
+            "qtest_gap_reproduction_max_absolute_error": qtest_max_error,
+        },
+        "layer_decisions": layer_decisions,
+        "bootstrap_unit": "article",
+        "bootstrap_replicates": 10_000,
+        "bootstrap_seeded_deterministically": True,
+    }
+
+
 def _validate_args(args: argparse.Namespace) -> None:
     if args.start_article < 0 or args.n_articles <= 0:
         raise ValueError("start_article must be non-negative and n_articles positive")
@@ -470,6 +893,14 @@ def _validate_args(args: argparse.Namespace) -> None:
             raise ValueError("budget_weights must be finite and positive")
     if args.ridge != 0:
         raise ValueError("multi-budget oracle Value fitting requires --ridge 0")
+    if args.value_factor_audit and not {"M3K", "M7K"}.issubset(
+        set(args.methods)
+    ):
+        raise ValueError("--value-factor-audit requires --methods M3K,M7K")
+    if args.value_factor_audit and args.budget_weights is not None and len(
+        {round(float(weight), 15) for weight in args.budget_weights}
+    ) != 1:
+        raise ValueError("--value-factor-audit requires equal budget weights")
     if args.questions_per_article <= 0:
         raise ValueError("questions_per_article must be positive")
     if args.queries_per_kv_head <= 0:
@@ -895,6 +1326,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     fit_records: List[Dict] = []
     test_records: List[Dict] = []
+    value_factor_fit_records: List[Dict] = []
+    value_factor_test_records: List[Dict] = []
     m9_optimization_records: List[Dict] = []
     diagnostics: List[Dict] = []
     sample_metadata: List[Dict] = []
@@ -1065,6 +1498,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             args.methods,
                             m9_config=m9_config,
                             value_minimax_config=value_minimax_config,
+                            value_factor_audit=args.value_factor_audit,
                             progress=lambda message, prefix=fit_prefix: _progress(
                                 f"{prefix} {message}"
                             ),
@@ -1073,6 +1507,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             fit_records.append({**row, "fit_seed": fit_seed})
                         for row in result.test_records:
                             test_records.append({**row, "fit_seed": fit_seed})
+                        for row in result.value_factor_fit_records:
+                            value_factor_fit_records.append(
+                                {**row, "fit_seed": fit_seed}
+                            )
+                        for row in result.value_factor_test_records:
+                            value_factor_test_records.append(
+                                {**row, "fit_seed": fit_seed}
+                            )
                         for row in result.m9_optimization_records:
                             m9_optimization_records.append(
                                 {
@@ -1134,6 +1576,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     article_rows, seed_rows, combined_rows = _build_summaries(test_records)
     gap_rows, gap_summary, worst_rows, worst_summary = _build_gap_rows(article_rows)
+    value_factor_summary: List[Dict] = []
+    value_factor_article_rows: List[Dict] = []
+    value_factor_decision: Dict = {
+        "status": "not_requested",
+        "scientific_pass": False,
+        "classification": "not_requested",
+    }
+    if args.value_factor_audit:
+        value_factor_summary, value_factor_article_rows = (
+            _build_value_factor_summary(
+                value_factor_fit_records,
+                value_factor_test_records,
+            )
+        )
+        value_factor_decision = _build_value_factor_decision(
+            value_factor_fit_records,
+            value_factor_test_records,
+            test_records,
+            value_factor_article_rows,
+        )
     (
         value_regret_summary,
         value_worst_regret_records,
@@ -1141,6 +1603,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ) = _build_value_regret_summaries(fit_records)
     _write_jsonl(output_dir / "fit_records.jsonl", fit_records)
     _write_jsonl(output_dir / "test_records.jsonl", test_records)
+    if args.value_factor_audit:
+        _write_jsonl(
+            output_dir / "value_factor_fit_records.jsonl",
+            value_factor_fit_records,
+        )
+        _write_jsonl(
+            output_dir / "value_factor_test_records.jsonl",
+            value_factor_test_records,
+        )
     _write_jsonl(
         output_dir / "m9_optimization_records.jsonl", m9_optimization_records
     )
@@ -1159,6 +1630,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     _write_csv(output_dir / "fit_records.csv", fit_records)
     _write_csv(output_dir / "test_records.csv", test_records)
+    if args.value_factor_audit:
+        _write_csv(
+            output_dir / "value_factor_fit_records.csv",
+            value_factor_fit_records,
+        )
+        _write_csv(
+            output_dir / "value_factor_test_records.csv",
+            value_factor_test_records,
+        )
+        _write_csv(output_dir / "value_factor_summary.csv", value_factor_summary)
     _write_csv(
         output_dir / "m9_optimization_records.csv", m9_optimization_records
     )
@@ -1206,6 +1687,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "successful_layer_heads": len(sample_metadata),
         "failure_count": len(failures),
         "m9_optimization_record_count": len(m9_optimization_records),
+        "value_factor_audit": bool(args.value_factor_audit),
+        "value_factor_fit_record_count": len(value_factor_fit_records),
+        "value_factor_test_record_count": len(value_factor_test_records),
+        "value_factor_summary_record_count": len(value_factor_summary),
+        "value_factor_scientific_pass": bool(
+            value_factor_decision.get("scientific_pass", False)
+        ),
         "tensor_artifacts_saved": False,
         "value_minimax_uncertified_units": sum(
             1
@@ -1223,6 +1711,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ),
         encoding="utf-8",
     )
+    if args.value_factor_audit:
+        (output_dir / "value_factor_decision.json").write_text(
+            json.dumps(
+                _json_safe(value_factor_decision),
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            ),
+            encoding="utf-8",
+        )
     _progress(
         f"Completed {len(sample_metadata)} layer/head fits with "
         f"{len(failures)} failures. Outputs: {output_dir}"

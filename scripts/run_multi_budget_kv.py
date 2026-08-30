@@ -186,6 +186,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--pairwise-normalized-value-tax-audit",
+        action="store_true",
+        help=(
+            "Emit Q-fit-only normalized M3K--M7K-NS taxes for every pair "
+            "using matched FP64 independent-loss scales."
+        ),
+    )
+    parser.add_argument(
         "--pairwise-value-tax-rank-rtol",
         type=float,
         default=DEFAULT_RANK_RTOL,
@@ -907,10 +915,13 @@ PAIRWISE_VALUE_TAX_SUMMARY_METRICS = (
 )
 
 
-def _build_pairwise_value_tax_summary(
+def _build_pairwise_tax_summary(
     records: Sequence[Mapping],
+    metrics: Sequence[str],
+    record_level: str,
+    bootstrap_seed_base: int,
 ) -> List[Dict]:
-    """Aggregate pair taxes as head median, seed median, then article median."""
+    """Aggregate pair metrics as head, seed, then article medians."""
 
     if not records:
         return []
@@ -941,7 +952,7 @@ def _build_pairwise_value_tax_summary(
         result["head_count"] = len(rows)
         result["from_budget_tokens"] = int(rows[0]["from_budget_tokens"])
         result["to_budget_tokens"] = int(rows[0]["to_budget_tokens"])
-        for metric in PAIRWISE_VALUE_TAX_SUMMARY_METRICS:
+        for metric in metrics:
             values = [
                 float(row[metric])
                 for row in rows
@@ -963,7 +974,7 @@ def _build_pairwise_value_tax_summary(
         result["head_count_max"] = max(int(row["head_count"]) for row in rows)
         result["from_budget_tokens"] = int(rows[0]["from_budget_tokens"])
         result["to_budget_tokens"] = int(rows[0]["to_budget_tokens"])
-        for metric in PAIRWISE_VALUE_TAX_SUMMARY_METRICS:
+        for metric in metrics:
             field = f"head_median_{metric}"
             values = [
                 float(row[field]) for row in rows if row.get(field) is not None
@@ -985,7 +996,7 @@ def _build_pairwise_value_tax_summary(
         to_tokens = [int(row["to_budget_tokens"]) for row in rows]
         result.update(
             {
-                "record_level": "layer_pair_article_summary",
+                "record_level": record_level,
                 "article_count": len(rows),
                 "seed_count_min": min(int(row["seed_count"]) for row in rows),
                 "seed_count_max": max(int(row["seed_count"]) for row in rows),
@@ -1004,7 +1015,7 @@ def _build_pairwise_value_tax_summary(
                 "bootstrap_replicates": 10_000,
             }
         )
-        for metric_index, metric in enumerate(PAIRWISE_VALUE_TAX_SUMMARY_METRICS):
+        for metric_index, metric in enumerate(metrics):
             field = f"seed_median_head_median_{metric}"
             values = [
                 float(row[field]) for row in rows if row.get(field) is not None
@@ -1018,7 +1029,7 @@ def _build_pairwise_value_tax_summary(
             low, high = _bootstrap_median_ci(
                 values,
                 bootstrap_seed=(
-                    30_000
+                    int(bootstrap_seed_base)
                     + int(result["layer_id"]) * 1_000
                     + int(result["from_budget_index"]) * 100
                     + int(result["to_budget_index"]) * 10
@@ -1032,12 +1043,55 @@ def _build_pairwise_value_tax_summary(
     return summaries
 
 
+def _build_pairwise_value_tax_summary(
+    records: Sequence[Mapping],
+) -> List[Dict]:
+    return _build_pairwise_tax_summary(
+        records,
+        PAIRWISE_VALUE_TAX_SUMMARY_METRICS,
+        "layer_pair_article_summary",
+        30_000,
+    )
+
+
+PAIRWISE_NORMALIZED_VALUE_TAX_SUMMARY_METRICS = (
+    "pair_normalized_tax",
+    "from_directional_normalized_regret",
+    "to_directional_normalized_regret",
+    "pair_to_all_normalized_tax_ratio",
+    "all_budget_normalized_tax",
+    "pair_raw_tax_relative_target",
+    "normalized_directional_closure_error_relative_scale",
+    "pair_weighted_svd_identity_error_relative_target",
+    "all_budget_weighted_svd_identity_error_relative_target",
+    "all_budget_normalized_tax_bound_error_relative_scale",
+    "production_m7k_ns_full_normalized_tax",
+    "production_m7k_ns_vs_fp64_oracle_gap",
+    "production_weight_gap_max",
+    "pair_joint_numerical_rank",
+    "pair_joint_condition_number",
+)
+
+
+def _build_pairwise_normalized_value_tax_summary(
+    records: Sequence[Mapping],
+) -> List[Dict]:
+    return _build_pairwise_tax_summary(
+        records,
+        PAIRWISE_NORMALIZED_VALUE_TAX_SUMMARY_METRICS,
+        "layer_pair_normalized_article_summary",
+        50_000,
+    )
+
+
 def _build_pairwise_value_tax_decision(
     records: Sequence[Mapping],
     diagnostics: Sequence[Mapping],
     failure_count: int,
     budget_count: int,
     expected_unit_count: int,
+    expected_joint_objective: str = "equal_raw_sse_sum",
+    bootstrap_seed_base: int = 40_000,
 ) -> Dict:
     """Validate pairwise artifacts and classify layer-level concentration."""
 
@@ -1127,7 +1181,7 @@ def _build_pairwise_value_tax_decision(
         "qfit_only": all(bool(row.get("qfit_only", False)) for row in records),
         "rank_convention_unique": len(rank_conventions) == 1,
         "routing_convention_unique": routing_conventions
-        == {("per_budget_omp_beta_fixed", "equal_raw_sse_sum")}
+        == {("per_budget_omp_beta_fixed", expected_joint_objective)}
         and all(
             len(
                 {
@@ -1174,7 +1228,7 @@ def _build_pairwise_value_tax_decision(
         center = float(median(values))
         low, high = _bootstrap_median_ci(
             values,
-            bootstrap_seed=40_000 + int(layer_id),
+            bootstrap_seed=int(bootstrap_seed_base) + int(layer_id),
         )
         classification = (
             "single_pair_concentrated"
@@ -1257,6 +1311,140 @@ def _build_pairwise_value_tax_decision(
     }
 
 
+def _build_pairwise_normalized_value_tax_decision(
+    records: Sequence[Mapping],
+    diagnostics: Sequence[Mapping],
+    failure_count: int,
+    budget_count: int,
+    expected_unit_count: int,
+) -> Dict:
+    """Validate matched-FP64 normalized pairwise compatibility artifacts."""
+
+    aliases = [
+        {
+            **row,
+            "from_directional_tax_sse": row[
+                "from_directional_normalized_regret"
+            ],
+            "to_directional_tax_sse": row[
+                "to_directional_normalized_regret"
+            ],
+            "t_obs_sse": row["pair_normalized_tax"],
+            "directional_closure_error_relative_target": row[
+                "normalized_directional_closure_error_relative_scale"
+            ],
+            "pair_svd_identity_error_relative_target": row[
+                "pair_weighted_svd_identity_error_relative_target"
+            ],
+            "all_budget_svd_identity_error_relative_target": row[
+                "all_budget_weighted_svd_identity_error_relative_target"
+            ],
+            "all_budget_tax_bound_error_relative_target": row[
+                "all_budget_normalized_tax_bound_error_relative_scale"
+            ],
+        }
+        for row in records
+    ]
+    decision = _build_pairwise_value_tax_decision(
+        aliases,
+        diagnostics,
+        failure_count,
+        budget_count,
+        expected_unit_count,
+        expected_joint_objective="normalized_independent_loss",
+        bootstrap_seed_base=60_000,
+    )
+    normalization_sources = {
+        str(row.get("normalization_source")) for row in records
+    }
+    unit_fields = ("sample_id", "fit_seed", "layer_id", "kv_head_id")
+    normalization_by_unit_budget: Dict[Tuple, Set[Tuple[float, float, float]]] = {}
+    full_weights_by_unit_budget: Dict[Tuple, Set[float]] = {}
+    pair_weights_match_scales = True
+    for row in records:
+        unit = tuple(row[field] for field in unit_fields)
+        from_budget = int(row["from_budget_index"])
+        to_budget = int(row["to_budget_index"])
+        from_scale = float(row["from_normalization_scale_sse"])
+        to_scale = float(row["to_normalization_scale_sse"])
+        floor = float(row["normalization_scale_floor_sse"])
+        normalization_by_unit_budget.setdefault(
+            (*unit, from_budget), set()
+        ).add((float(row["l_from_star_sse"]), from_scale, floor))
+        normalization_by_unit_budget.setdefault(
+            (*unit, to_budget), set()
+        ).add((float(row["l_to_star_sse"]), to_scale, floor))
+        full_weights_by_unit_budget.setdefault(
+            (*unit, from_budget), set()
+        ).add(float(row["full_from_normalized_weight"]))
+        full_weights_by_unit_budget.setdefault(
+            (*unit, to_budget), set()
+        ).add(float(row["full_to_normalized_weight"]))
+        inverse_total = 1.0 / from_scale + 1.0 / to_scale
+        expected_from_weight = (1.0 / from_scale) / inverse_total
+        expected_to_weight = (1.0 / to_scale) / inverse_total
+        pair_weights_match_scales = pair_weights_match_scales and math.isclose(
+            float(row["pair_from_normalized_weight"]),
+            expected_from_weight,
+            rel_tol=1e-12,
+            abs_tol=1e-15,
+        ) and math.isclose(
+            float(row["pair_to_normalized_weight"]),
+            expected_to_weight,
+            rel_tol=1e-12,
+            abs_tol=1e-15,
+        )
+    decision["gates"]["normalization_convention_unique"] = (
+        normalization_sources == {"matched_fp64_independent_oracle"}
+        and all(float(row["from_normalization_scale_sse"]) > 0.0 for row in records)
+        and all(float(row["to_normalization_scale_sse"]) > 0.0 for row in records)
+    )
+    decision["gates"]["normalization_scale_consistent_per_budget"] = (
+        bool(normalization_by_unit_budget)
+        and all(
+            len(values) == 1
+            for values in normalization_by_unit_budget.values()
+        )
+        and all(len(values) == 1 for values in full_weights_by_unit_budget.values())
+        and pair_weights_match_scales
+    )
+    scientific_pass = all(decision["gates"].values())
+    decision["status"] = "passed" if scientific_pass else "failed"
+    decision["scientific_pass"] = scientific_pass
+    decision["classification"] = (
+        "layer_stratified" if scientific_pass else "audit_invalid"
+    )
+    decision["claim_boundary"] = (
+        "Q-fit-only fixed-OMP, per-budget-beta normalized shared-Value "
+        "compatibility using matched FP64 independent-loss scales; not "
+        "regularization, held-out, QA, perplexity, or decode."
+    )
+    decision["interpretation_note"] = (
+        "Normalized pair taxes overlap and must not be summed to explain the "
+        "normalized all-budget tax. Production M7K-NS gaps are diagnostics "
+        "only and do not define the matched FP64 denominator."
+    )
+    decision["thresholds"] = {
+        "normalized_directional_closure_relative_scale_max": 1e-9,
+        "weighted_svd_identity_relative_target_max": 1e-9,
+        "normalized_all_budget_bound_relative_scale_max": 1e-9,
+        "single_pair_concentrated_rho_min": 0.75,
+        "diffuse_multi_budget_rho_max": 0.50,
+    }
+    observed = decision["observed"]
+    observed[
+        "maximum_normalized_directional_closure_error_relative_scale"
+    ] = observed.pop("maximum_directional_closure_error_relative_target")
+    observed[
+        "maximum_weighted_svd_identity_error_relative_target"
+    ] = observed.pop("maximum_svd_loss_identity_error_relative_target")
+    observed[
+        "maximum_normalized_all_budget_bound_error_relative_scale"
+    ] = observed.pop("maximum_all_budget_bound_error_relative_target")
+    observed["normalization_sources"] = sorted(normalization_sources)
+    return decision
+
+
 def _validate_args(args: argparse.Namespace) -> None:
     if args.start_article < 0 or args.n_articles <= 0:
         raise ValueError("start_article must be non-negative and n_articles positive")
@@ -1295,6 +1483,23 @@ def _validate_args(args: argparse.Namespace) -> None:
     ):
         raise ValueError(
             "--pairwise-value-tax-audit requires equal budget weights"
+        )
+    if args.pairwise_normalized_value_tax_audit and not {
+        "M3K",
+        "M7K-NS",
+    }.issubset(set(args.methods)):
+        raise ValueError(
+            "--pairwise-normalized-value-tax-audit requires "
+            "--methods M3K,M7K-NS"
+        )
+    if (
+        args.pairwise_normalized_value_tax_audit
+        and args.budget_weights is not None
+        and len({round(float(weight), 15) for weight in args.budget_weights}) != 1
+    ):
+        raise ValueError(
+            "--pairwise-normalized-value-tax-audit requires equal "
+            "budget weights"
         )
     if (
         not math.isfinite(float(args.pairwise_value_tax_rank_rtol))
@@ -1731,6 +1936,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     value_factor_fit_records: List[Dict] = []
     value_factor_test_records: List[Dict] = []
     pairwise_value_tax_records: List[Dict] = []
+    pairwise_normalized_value_tax_records: List[Dict] = []
     m9_optimization_records: List[Dict] = []
     diagnostics: List[Dict] = []
     sample_metadata: List[Dict] = []
@@ -1905,6 +2111,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             pairwise_value_tax_audit=(
                                 args.pairwise_value_tax_audit
                             ),
+                            pairwise_normalized_value_tax_audit=(
+                                args.pairwise_normalized_value_tax_audit
+                            ),
                             pairwise_value_tax_rank_rtol=(
                                 args.pairwise_value_tax_rank_rtol
                             ),
@@ -1926,6 +2135,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             )
                         for row in result.pairwise_value_tax_records:
                             pairwise_value_tax_records.append(
+                                {
+                                    **row,
+                                    "dataset_index": dataset_index,
+                                    "fit_seed": fit_seed,
+                                }
+                            )
+                        for row in result.pairwise_normalized_value_tax_records:
+                            pairwise_normalized_value_tax_records.append(
                                 {
                                     **row,
                                     "dataset_index": dataset_index,
@@ -2036,6 +2253,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             len(args.budget_ratios),
             pairwise_value_tax_expected_unit_count,
         )
+    pairwise_normalized_value_tax_summary: List[Dict] = []
+    pairwise_normalized_value_tax_decision: Dict = {
+        "status": "not_requested",
+        "scientific_pass": False,
+        "classification": "not_requested",
+    }
+    if args.pairwise_normalized_value_tax_audit:
+        pairwise_normalized_value_tax_summary = (
+            _build_pairwise_normalized_value_tax_summary(
+                pairwise_normalized_value_tax_records
+            )
+        )
+        pairwise_normalized_value_tax_decision = (
+            _build_pairwise_normalized_value_tax_decision(
+                pairwise_normalized_value_tax_records,
+                diagnostics,
+                len(failures),
+                len(args.budget_ratios),
+                pairwise_value_tax_expected_unit_count,
+            )
+        )
     (
         value_regret_summary,
         value_worst_regret_records,
@@ -2060,6 +2298,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _write_jsonl(
             output_dir / "pairwise_value_tax_summary.jsonl",
             pairwise_value_tax_summary,
+        )
+    if args.pairwise_normalized_value_tax_audit:
+        _write_jsonl(
+            output_dir / "pairwise_normalized_value_tax_records.jsonl",
+            pairwise_normalized_value_tax_records,
+        )
+        _write_jsonl(
+            output_dir / "pairwise_normalized_value_tax_summary.jsonl",
+            pairwise_normalized_value_tax_summary,
         )
     _write_jsonl(
         output_dir / "m9_optimization_records.jsonl", m9_optimization_records
@@ -2097,6 +2344,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _write_csv(
             output_dir / "pairwise_value_tax_summary.csv",
             pairwise_value_tax_summary,
+        )
+    if args.pairwise_normalized_value_tax_audit:
+        _write_csv(
+            output_dir / "pairwise_normalized_value_tax_records.csv",
+            pairwise_normalized_value_tax_records,
+        )
+        _write_csv(
+            output_dir / "pairwise_normalized_value_tax_summary.csv",
+            pairwise_normalized_value_tax_summary,
         )
     _write_csv(
         output_dir / "m9_optimization_records.csv", m9_optimization_records
@@ -2182,6 +2438,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "pairwise_value_tax_scientific_pass": bool(
             pairwise_value_tax_decision.get("scientific_pass", False)
         ),
+        "pairwise_normalized_value_tax_audit": bool(
+            args.pairwise_normalized_value_tax_audit
+        ),
+        "pairwise_normalized_value_tax_qfit_only": True,
+        "pairwise_normalized_value_tax_record_count": len(
+            pairwise_normalized_value_tax_records
+        ),
+        "pairwise_normalized_value_tax_expected_unit_count": (
+            pairwise_value_tax_expected_unit_count
+        ),
+        "pairwise_normalized_value_tax_expected_record_count": (
+            pairwise_value_tax_expected_unit_count
+            * len(args.budget_ratios)
+            * (len(args.budget_ratios) - 1)
+            // 2
+        ),
+        "pairwise_normalized_value_tax_expected_summary_record_count": (
+            len(selected_layers)
+            * len(args.budget_ratios)
+            * (len(args.budget_ratios) - 1)
+            // 2
+        ),
+        "pairwise_normalized_value_tax_summary_record_count": len(
+            pairwise_normalized_value_tax_summary
+        ),
+        "pairwise_normalized_value_tax_rank_rtol": float(
+            args.pairwise_value_tax_rank_rtol
+        ),
+        "pairwise_normalized_value_tax_projection_solver": (
+            "fp64_reduced_qr_weighted_truncated_svd"
+        ),
+        "pairwise_normalized_value_tax_normalization_source": (
+            "matched_fp64_independent_oracle"
+        ),
+        "pairwise_normalized_value_tax_scientific_pass": bool(
+            pairwise_normalized_value_tax_decision.get(
+                "scientific_pass", False
+            )
+        ),
         "tensor_artifacts_saved": False,
         "value_minimax_uncertified_units": sum(
             1
@@ -2213,6 +2508,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         (output_dir / "pairwise_value_tax_decision.json").write_text(
             json.dumps(
                 _json_safe(pairwise_value_tax_decision),
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            ),
+            encoding="utf-8",
+        )
+    if args.pairwise_normalized_value_tax_audit:
+        (
+            output_dir / "pairwise_normalized_value_tax_decision.json"
+        ).write_text(
+            json.dumps(
+                _json_safe(pairwise_normalized_value_tax_decision),
                 ensure_ascii=False,
                 indent=2,
                 allow_nan=False,

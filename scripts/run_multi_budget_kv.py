@@ -13,7 +13,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -33,6 +33,7 @@ from compaction.analysis.multi_budget_kv import (
     compute_budgets,
     run_multi_budget_experiment,
 )
+from compaction.analysis.value_projection import DEFAULT_RANK_RTOL
 
 DEFAULT_MODEL_NAME = "/share/home/22551317/Models/Qwen3-4B"
 FORBIDDEN_TENSOR_SUFFIXES = {".pt", ".pth", ".npy", ".npz"}
@@ -175,6 +176,20 @@ def build_parser() -> argparse.ArgumentParser:
             "Emit scalar-only M3K--M7K Value-disagreement and functional-"
             "sensitivity decompositions on Q_fit and Q_test."
         ),
+    )
+    parser.add_argument(
+        "--pairwise-value-tax-audit",
+        action="store_true",
+        help=(
+            "Emit Q-fit-only fixed-routing taxes for every pair of budgets "
+            "using matched FP64 reduced-QR/SVD Value oracles."
+        ),
+    )
+    parser.add_argument(
+        "--pairwise-value-tax-rank-rtol",
+        type=float,
+        default=DEFAULT_RANK_RTOL,
+        help="Relative singular-value cutoff for the FP64 pairwise oracle.",
     )
     parser.add_argument("--system-prompt", default=None)
     parser.add_argument("--max-model-len", type=int, default=None)
@@ -876,6 +891,372 @@ def _build_value_factor_decision(
     }
 
 
+PAIRWISE_VALUE_TAX_SUMMARY_METRICS = (
+    "t_norm",
+    "t_rel",
+    "from_directional_tax_relative_target",
+    "to_directional_tax_relative_target",
+    "pair_to_all_tax_ratio",
+    "all_budget_tax_relative_target",
+    "directional_closure_error_relative_target",
+    "pair_svd_identity_error_relative_target",
+    "all_budget_svd_identity_error_relative_target",
+    "all_budget_tax_bound_error_relative_target",
+    "pair_joint_numerical_rank",
+    "pair_joint_condition_number",
+)
+
+
+def _build_pairwise_value_tax_summary(
+    records: Sequence[Mapping],
+) -> List[Dict]:
+    """Aggregate pair taxes as head median, seed median, then article median."""
+
+    if not records:
+        return []
+    pair_fields = (
+        "from_budget_index",
+        "to_budget_index",
+        "from_budget_ratio",
+        "to_budget_ratio",
+        "is_adjacent",
+        "is_min_anchor",
+        "is_max_anchor",
+        "is_endpoint",
+    )
+    head_group_fields = (
+        "sample_id",
+        "dataset_index",
+        "fit_seed",
+        "layer_id",
+        *pair_fields,
+    )
+    head_groups: Dict[Tuple, List[Mapping]] = {}
+    for row in records:
+        key = tuple(row[field] for field in head_group_fields)
+        head_groups.setdefault(key, []).append(row)
+    head_rows: List[Dict] = []
+    for key, rows in sorted(head_groups.items()):
+        result = {field: value for field, value in zip(head_group_fields, key)}
+        result["head_count"] = len(rows)
+        result["from_budget_tokens"] = int(rows[0]["from_budget_tokens"])
+        result["to_budget_tokens"] = int(rows[0]["to_budget_tokens"])
+        for metric in PAIRWISE_VALUE_TAX_SUMMARY_METRICS:
+            values = [
+                float(row[metric])
+                for row in rows
+                if row.get(metric) is not None
+            ]
+            result[f"head_median_{metric}"] = median(values) if values else None
+        head_rows.append(result)
+
+    seed_group_fields = ("sample_id", "dataset_index", "layer_id", *pair_fields)
+    seed_groups: Dict[Tuple, List[Mapping]] = {}
+    for row in head_rows:
+        key = tuple(row[field] for field in seed_group_fields)
+        seed_groups.setdefault(key, []).append(row)
+    article_rows: List[Dict] = []
+    for key, rows in sorted(seed_groups.items()):
+        result = {field: value for field, value in zip(seed_group_fields, key)}
+        result["seed_count"] = len(rows)
+        result["head_count_min"] = min(int(row["head_count"]) for row in rows)
+        result["head_count_max"] = max(int(row["head_count"]) for row in rows)
+        result["from_budget_tokens"] = int(rows[0]["from_budget_tokens"])
+        result["to_budget_tokens"] = int(rows[0]["to_budget_tokens"])
+        for metric in PAIRWISE_VALUE_TAX_SUMMARY_METRICS:
+            field = f"head_median_{metric}"
+            values = [
+                float(row[field]) for row in rows if row.get(field) is not None
+            ]
+            result[f"seed_median_head_median_{metric}"] = (
+                median(values) if values else None
+            )
+        article_rows.append(result)
+
+    summary_fields = ("layer_id", *pair_fields)
+    summary_groups: Dict[Tuple, List[Mapping]] = {}
+    for row in article_rows:
+        key = tuple(row[field] for field in summary_fields)
+        summary_groups.setdefault(key, []).append(row)
+    summaries: List[Dict] = []
+    for key, rows in sorted(summary_groups.items()):
+        result = {field: value for field, value in zip(summary_fields, key)}
+        from_tokens = [int(row["from_budget_tokens"]) for row in rows]
+        to_tokens = [int(row["to_budget_tokens"]) for row in rows]
+        result.update(
+            {
+                "record_level": "layer_pair_article_summary",
+                "article_count": len(rows),
+                "seed_count_min": min(int(row["seed_count"]) for row in rows),
+                "seed_count_max": max(int(row["seed_count"]) for row in rows),
+                "head_count_min": min(int(row["head_count_min"]) for row in rows),
+                "head_count_max": max(int(row["head_count_max"]) for row in rows),
+                "from_budget_tokens_mean": sum(from_tokens) / len(from_tokens),
+                "from_budget_tokens_min": min(from_tokens),
+                "from_budget_tokens_max": max(from_tokens),
+                "to_budget_tokens_mean": sum(to_tokens) / len(to_tokens),
+                "to_budget_tokens_min": min(to_tokens),
+                "to_budget_tokens_max": max(to_tokens),
+                "aggregation_order": (
+                    "kv_head_median_then_seed_median_then_article_median"
+                ),
+                "bootstrap_unit": "article",
+                "bootstrap_replicates": 10_000,
+            }
+        )
+        for metric_index, metric in enumerate(PAIRWISE_VALUE_TAX_SUMMARY_METRICS):
+            field = f"seed_median_head_median_{metric}"
+            values = [
+                float(row[field]) for row in rows if row.get(field) is not None
+            ]
+            result[f"article_count_{metric}"] = len(values)
+            if not values:
+                result[f"article_median_{metric}"] = None
+                result[f"bootstrap_ci_low_{metric}"] = None
+                result[f"bootstrap_ci_high_{metric}"] = None
+                continue
+            low, high = _bootstrap_median_ci(
+                values,
+                bootstrap_seed=(
+                    30_000
+                    + int(result["layer_id"]) * 1_000
+                    + int(result["from_budget_index"]) * 100
+                    + int(result["to_budget_index"]) * 10
+                    + metric_index
+                ),
+            )
+            result[f"article_median_{metric}"] = float(median(values))
+            result[f"bootstrap_ci_low_{metric}"] = low
+            result[f"bootstrap_ci_high_{metric}"] = high
+        summaries.append(result)
+    return summaries
+
+
+def _build_pairwise_value_tax_decision(
+    records: Sequence[Mapping],
+    diagnostics: Sequence[Mapping],
+    failure_count: int,
+    budget_count: int,
+    expected_unit_count: int,
+) -> Dict:
+    """Validate pairwise artifacts and classify layer-level concentration."""
+
+    closure_threshold = 1e-9
+    bound_threshold = 1e-9
+    expected_pairs = int(budget_count) * (int(budget_count) - 1) // 2
+    unit_fields = ("sample_id", "fit_seed", "layer_id", "kv_head_id")
+    unit_rows: Dict[Tuple, Mapping] = {}
+    for row in records:
+        unit_rows.setdefault(tuple(row[field] for field in unit_fields), row)
+    expected_records = int(expected_unit_count) * expected_pairs
+    maximum_closure = max(
+        (
+            float(row["directional_closure_error_relative_target"])
+            for row in records
+        ),
+        default=0.0,
+    )
+    maximum_bound_error = max(
+        (
+            float(row["all_budget_tax_bound_error_relative_target"])
+            for row in records
+        ),
+        default=0.0,
+    )
+    maximum_svd_identity_error = max(
+        (
+            max(
+                float(row["pair_svd_identity_error_relative_target"]),
+                float(row["all_budget_svd_identity_error_relative_target"]),
+            )
+            for row in records
+        ),
+        default=0.0,
+    )
+    rank_conventions = {
+        (str(row["projection_solver"]), float(row["rank_rtol"]))
+        for row in records
+    }
+    routing_conventions = {
+        (str(row.get("routing_source")), str(row.get("joint_objective")))
+        for row in records
+    }
+    pair_counts: Dict[Tuple, int] = {}
+    unit_pair_indices: Dict[Tuple, Set[Tuple[int, int]]] = {}
+    for row in records:
+        unit = tuple(row[field] for field in unit_fields)
+        pair_counts[unit] = pair_counts.get(unit, 0) + 1
+        unit_pair_indices.setdefault(unit, set()).add(
+            (
+                int(row["from_budget_index"]),
+                int(row["to_budget_index"]),
+            )
+        )
+    expected_pair_indices = {
+        (from_index, to_index)
+        for from_index in range(int(budget_count) - 1)
+        for to_index in range(from_index + 1, int(budget_count))
+    }
+    gates = {
+        "records_present": bool(records),
+        "failure_free": int(failure_count) == 0,
+        "successful_unit_count_complete": (
+            len(unit_rows) == int(expected_unit_count)
+        ),
+        "record_count_complete": len(records) == expected_records,
+        "pair_count_complete_per_unit": bool(pair_counts)
+        and all(count == expected_pairs for count in pair_counts.values())
+        and all(
+            indices == expected_pair_indices
+            for indices in unit_pair_indices.values()
+        ),
+        "all_metrics_finite": all(
+            bool(row.get("all_metrics_finite", False)) for row in records
+        ),
+        "directional_tax_nonnegative": all(
+            float(row["from_directional_tax_sse"]) >= 0.0
+            and float(row["to_directional_tax_sse"]) >= 0.0
+            and float(row["t_obs_sse"]) >= 0.0
+            for row in records
+        ),
+        "directional_closure_valid": maximum_closure <= closure_threshold,
+        "svd_loss_identity_valid": (
+            maximum_svd_identity_error <= closure_threshold
+        ),
+        "all_budget_bound_valid": maximum_bound_error <= bound_threshold,
+        "qfit_only": all(bool(row.get("qfit_only", False)) for row in records),
+        "rank_convention_unique": len(rank_conventions) == 1,
+        "routing_convention_unique": routing_conventions
+        == {("per_budget_omp_beta_fixed", "equal_raw_sse_sum")}
+        and all(
+            len(
+                {
+                    int(row["q_fit_row_count"])
+                    for row in records
+                    if tuple(row[field] for field in unit_fields) == unit
+                }
+            )
+            == 1
+            for unit in pair_counts
+        ),
+        "nested_support_verified": bool(diagnostics)
+        and all(bool(row.get("trajectory_prefix_is_exact_all", False)) for row in diagnostics),
+        "scalar_records_only": all(
+            not isinstance(value, torch.Tensor)
+            for row in records
+            for value in row.values()
+        ),
+    }
+
+    article_head_groups: Dict[Tuple, List[float]] = {}
+    worst_pair_counts: Dict[Tuple[int, int, int], int] = {}
+    for unit, row in unit_rows.items():
+        sample_id, fit_seed, layer_id, _ = unit
+        article_head_groups.setdefault(
+            (sample_id, int(fit_seed), int(layer_id)), []
+        ).append(float(row["rho_max"]))
+        pair_key = (
+            int(layer_id),
+            int(row["worst_from_budget_index"]),
+            int(row["worst_to_budget_index"]),
+        )
+        worst_pair_counts[pair_key] = worst_pair_counts.get(pair_key, 0) + 1
+    article_seed_groups: Dict[Tuple, List[float]] = {}
+    for (sample_id, fit_seed, layer_id), values in article_head_groups.items():
+        article_seed_groups.setdefault((sample_id, layer_id), []).append(
+            float(median(values))
+        )
+    layer_values: Dict[int, List[float]] = {}
+    for (_, layer_id), values in article_seed_groups.items():
+        layer_values.setdefault(int(layer_id), []).append(float(median(values)))
+    layer_decisions = []
+    for layer_id, values in sorted(layer_values.items()):
+        center = float(median(values))
+        low, high = _bootstrap_median_ci(
+            values,
+            bootstrap_seed=40_000 + int(layer_id),
+        )
+        classification = (
+            "single_pair_concentrated"
+            if center >= 0.75
+            else "diffuse_multi_budget"
+            if center <= 0.50
+            else "mixed"
+        )
+        next_step = (
+            "run_frozen_prefix_suffix_only_appendability_on_modal_worst_pair"
+            if classification == "single_pair_concentrated"
+            else "compute_all_ten_triple_taxes"
+            if classification == "diffuse_multi_budget"
+            else "retain_mixed_and_do_not_claim_single_transition"
+        )
+        candidates = [
+            (count, from_index, to_index)
+            for (candidate_layer, from_index, to_index), count in worst_pair_counts.items()
+            if candidate_layer == layer_id
+        ]
+        count, from_index, to_index = max(candidates)
+        layer_decisions.append(
+            {
+                "layer_id": layer_id,
+                "article_count": len(values),
+                "rho_max_median": center,
+                "rho_max_bootstrap_ci_low": low,
+                "rho_max_bootstrap_ci_high": high,
+                "classification": classification,
+                "next_step": next_step,
+                "modal_worst_from_budget_index": from_index,
+                "modal_worst_to_budget_index": to_index,
+                "modal_worst_pair_unit_count": count,
+            }
+        )
+
+    scientific_pass = all(gates.values())
+    return {
+        "status": "passed" if scientific_pass else "failed",
+        "scientific_pass": scientific_pass,
+        "classification": "layer_stratified" if scientific_pass else "audit_invalid",
+        "claim_boundary": (
+            "Q-fit-only fixed-OMP, per-budget-beta shared-Value pairwise "
+            "compatibility; not regularization, held-out, QA, perplexity, or decode."
+        ),
+        "interpretation_note": (
+            "Pairwise taxes overlap and must not be summed to explain the "
+            "all-budget tax. Directional taxes identify which budget is "
+            "sacrificed by each shared fit."
+        ),
+        "gates": gates,
+        "thresholds": {
+            "directional_closure_relative_target_max": closure_threshold,
+            "svd_loss_identity_relative_target_max": closure_threshold,
+            "all_budget_bound_relative_target_max": bound_threshold,
+            "single_pair_concentrated_rho_min": 0.75,
+            "diffuse_multi_budget_rho_max": 0.50,
+        },
+        "observed": {
+            "record_count": len(records),
+            "expected_record_count": expected_records,
+            "unit_count": len(unit_rows),
+            "expected_unit_count": int(expected_unit_count),
+            "expected_pairs_per_unit": expected_pairs,
+            "maximum_directional_closure_error_relative_target": maximum_closure,
+            "maximum_svd_loss_identity_error_relative_target": (
+                maximum_svd_identity_error
+            ),
+            "maximum_all_budget_bound_error_relative_target": maximum_bound_error,
+            "rank_conventions": [
+                {"projection_solver": solver, "rank_rtol": rank_rtol}
+                for solver, rank_rtol in sorted(rank_conventions)
+            ],
+        },
+        "layer_decisions": layer_decisions,
+        "aggregation_order": "kv_head_median_then_seed_median_then_article_median",
+        "bootstrap_unit": "article",
+        "bootstrap_replicates": 10_000,
+        "bootstrap_seeded_deterministically": True,
+    }
+
+
 def _validate_args(args: argparse.Namespace) -> None:
     if args.start_article < 0 or args.n_articles <= 0:
         raise ValueError("start_article must be non-negative and n_articles positive")
@@ -901,6 +1282,27 @@ def _validate_args(args: argparse.Namespace) -> None:
         {round(float(weight), 15) for weight in args.budget_weights}
     ) != 1:
         raise ValueError("--value-factor-audit requires equal budget weights")
+    if args.pairwise_value_tax_audit and not {"M3K", "M7K"}.issubset(
+        set(args.methods)
+    ):
+        raise ValueError(
+            "--pairwise-value-tax-audit requires --methods M3K,M7K"
+        )
+    if (
+        args.pairwise_value_tax_audit
+        and args.budget_weights is not None
+        and len({round(float(weight), 15) for weight in args.budget_weights}) != 1
+    ):
+        raise ValueError(
+            "--pairwise-value-tax-audit requires equal budget weights"
+        )
+    if (
+        not math.isfinite(float(args.pairwise_value_tax_rank_rtol))
+        or float(args.pairwise_value_tax_rank_rtol) <= 0.0
+    ):
+        raise ValueError(
+            "--pairwise-value-tax-rank-rtol must be finite and positive"
+        )
     if args.questions_per_article <= 0:
         raise ValueError("questions_per_article must be positive")
     if args.queries_per_kv_head <= 0:
@@ -1328,6 +1730,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     test_records: List[Dict] = []
     value_factor_fit_records: List[Dict] = []
     value_factor_test_records: List[Dict] = []
+    pairwise_value_tax_records: List[Dict] = []
     m9_optimization_records: List[Dict] = []
     diagnostics: List[Dict] = []
     sample_metadata: List[Dict] = []
@@ -1499,6 +1902,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             m9_config=m9_config,
                             value_minimax_config=value_minimax_config,
                             value_factor_audit=args.value_factor_audit,
+                            pairwise_value_tax_audit=(
+                                args.pairwise_value_tax_audit
+                            ),
+                            pairwise_value_tax_rank_rtol=(
+                                args.pairwise_value_tax_rank_rtol
+                            ),
                             progress=lambda message, prefix=fit_prefix: _progress(
                                 f"{prefix} {message}"
                             ),
@@ -1514,6 +1923,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         for row in result.value_factor_test_records:
                             value_factor_test_records.append(
                                 {**row, "fit_seed": fit_seed}
+                            )
+                        for row in result.pairwise_value_tax_records:
+                            pairwise_value_tax_records.append(
+                                {
+                                    **row,
+                                    "dataset_index": dataset_index,
+                                    "fit_seed": fit_seed,
+                                }
                             )
                         for row in result.m9_optimization_records:
                             m9_optimization_records.append(
@@ -1596,6 +2013,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             test_records,
             value_factor_article_rows,
         )
+    pairwise_value_tax_summary: List[Dict] = []
+    pairwise_value_tax_decision: Dict = {
+        "status": "not_requested",
+        "scientific_pass": False,
+        "classification": "not_requested",
+    }
+    pairwise_value_tax_expected_unit_count = (
+        len(articles)
+        * len(args.seeds)
+        * len(selected_layers)
+        * len(selected_heads)
+    )
+    if args.pairwise_value_tax_audit:
+        pairwise_value_tax_summary = _build_pairwise_value_tax_summary(
+            pairwise_value_tax_records
+        )
+        pairwise_value_tax_decision = _build_pairwise_value_tax_decision(
+            pairwise_value_tax_records,
+            diagnostics,
+            len(failures),
+            len(args.budget_ratios),
+            pairwise_value_tax_expected_unit_count,
+        )
     (
         value_regret_summary,
         value_worst_regret_records,
@@ -1611,6 +2051,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _write_jsonl(
             output_dir / "value_factor_test_records.jsonl",
             value_factor_test_records,
+        )
+    if args.pairwise_value_tax_audit:
+        _write_jsonl(
+            output_dir / "pairwise_value_tax_records.jsonl",
+            pairwise_value_tax_records,
+        )
+        _write_jsonl(
+            output_dir / "pairwise_value_tax_summary.jsonl",
+            pairwise_value_tax_summary,
         )
     _write_jsonl(
         output_dir / "m9_optimization_records.jsonl", m9_optimization_records
@@ -1640,6 +2089,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             value_factor_test_records,
         )
         _write_csv(output_dir / "value_factor_summary.csv", value_factor_summary)
+    if args.pairwise_value_tax_audit:
+        _write_csv(
+            output_dir / "pairwise_value_tax_records.csv",
+            pairwise_value_tax_records,
+        )
+        _write_csv(
+            output_dir / "pairwise_value_tax_summary.csv",
+            pairwise_value_tax_summary,
+        )
     _write_csv(
         output_dir / "m9_optimization_records.csv", m9_optimization_records
     )
@@ -1694,6 +2152,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "value_factor_scientific_pass": bool(
             value_factor_decision.get("scientific_pass", False)
         ),
+        "pairwise_value_tax_audit": bool(args.pairwise_value_tax_audit),
+        "pairwise_value_tax_qfit_only": True,
+        "pairwise_value_tax_record_count": len(pairwise_value_tax_records),
+        "pairwise_value_tax_expected_unit_count": (
+            pairwise_value_tax_expected_unit_count
+        ),
+        "pairwise_value_tax_expected_record_count": (
+            pairwise_value_tax_expected_unit_count
+            * len(args.budget_ratios)
+            * (len(args.budget_ratios) - 1)
+            // 2
+        ),
+        "pairwise_value_tax_expected_summary_record_count": (
+            len(selected_layers)
+            * len(args.budget_ratios)
+            * (len(args.budget_ratios) - 1)
+            // 2
+        ),
+        "pairwise_value_tax_summary_record_count": len(
+            pairwise_value_tax_summary
+        ),
+        "pairwise_value_tax_rank_rtol": float(
+            args.pairwise_value_tax_rank_rtol
+        ),
+        "pairwise_value_tax_projection_solver": (
+            "fp64_reduced_qr_truncated_svd"
+        ),
+        "pairwise_value_tax_scientific_pass": bool(
+            pairwise_value_tax_decision.get("scientific_pass", False)
+        ),
         "tensor_artifacts_saved": False,
         "value_minimax_uncertified_units": sum(
             1
@@ -1715,6 +2203,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         (output_dir / "value_factor_decision.json").write_text(
             json.dumps(
                 _json_safe(value_factor_decision),
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            ),
+            encoding="utf-8",
+        )
+    if args.pairwise_value_tax_audit:
+        (output_dir / "pairwise_value_tax_decision.json").write_text(
+            json.dumps(
+                _json_safe(pairwise_value_tax_decision),
                 ensure_ascii=False,
                 indent=2,
                 allow_nan=False,

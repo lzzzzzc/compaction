@@ -28,12 +28,16 @@ from compaction.analysis.multi_budget_kv import (
     fit_value_oracles,
     run_multi_budget_experiment,
     teacher_lse,
+    _pairwise_value_tax_records,
     _validate_value_factor_pair,
     _value_factor_metrics,
 )
+from compaction.analysis.value_projection import pairwise_shared_prefix_value_tax
 from scripts.run_multi_budget_kv import (
     DEFAULT_MODEL_NAME,
     _build_gap_rows,
+    _build_pairwise_value_tax_decision,
+    _build_pairwise_value_tax_summary,
     _build_value_factor_decision,
     _build_value_factor_summary,
     _build_value_regret_summaries,
@@ -158,6 +162,7 @@ class MultiBudgetKVTest(unittest.TestCase):
             )
         checkpoint_call.assert_called_once()
         self.assertEqual(len(result.caches), 9)
+        self.assertEqual(result.pairwise_value_tax_records, [])
         self.assertEqual(result.diagnostics["cache_count"], 9)
         maximum_indices = result.omp_checkpoints[4]["indices"]
         for budget in self.config.budgets:
@@ -171,8 +176,14 @@ class MultiBudgetKVTest(unittest.TestCase):
             budgets=(1, 2, 3, 4, 5),
             budget_ratios=(0.05, 0.0625, 0.075, 0.0875, 0.10),
         )
-        result = run_multi_budget_experiment(self.problem, self.omp, config)
+        result = run_multi_budget_experiment(
+            self.problem,
+            self.omp,
+            config,
+            pairwise_value_tax_audit=True,
+        )
         self.assertEqual(len(result.caches), 15)
+        self.assertEqual(len(result.pairwise_value_tax_records), 10)
         self.assertEqual(result.diagnostics["expected_cache_count"], 15)
         self.assertTrue(result.diagnostics["m6k_value_prefix_exact_all"])
         self.assertTrue(result.diagnostics["m7k_value_prefix_exact_all"])
@@ -327,6 +338,186 @@ class MultiBudgetKVTest(unittest.TestCase):
             ],
             1e-6,
         )
+
+    def test_pairwise_value_tax_audit_emits_all_pairs_and_closes(self):
+        result = run_multi_budget_experiment(
+            self.problem,
+            self.omp,
+            self.config,
+            ("M3K", "M7K"),
+            pairwise_value_tax_audit=True,
+        )
+        records = result.pairwise_value_tax_records
+        self.assertEqual(len(records), 3)
+        self.assertEqual(
+            {(row["from_budget_index"], row["to_budget_index"]) for row in records},
+            {(0, 1), (0, 2), (1, 2)},
+        )
+        for row in records:
+            self.assertEqual(row["split"], "q_fit")
+            self.assertTrue(row["qfit_only"])
+            self.assertEqual(row["q_fit_row_count"], self.q_fit.shape[0])
+            self.assertGreaterEqual(row["from_directional_tax_sse"], 0.0)
+            self.assertGreaterEqual(row["to_directional_tax_sse"], 0.0)
+            self.assertAlmostEqual(
+                row["t_obs_sse"],
+                row["from_directional_tax_sse"]
+                + row["to_directional_tax_sse"],
+                places=9,
+            )
+            self.assertLessEqual(
+                row["t_obs_sse"],
+                row["all_budget_tax_sse"]
+                + 1e-9 * max(row["target_output_sse"], self.config.epsilon),
+            )
+            self.assertLessEqual(
+                row["pair_svd_identity_error_relative_target"], 1e-9
+            )
+            self.assertFalse(
+                any(isinstance(value, torch.Tensor) for value in row.values())
+            )
+        self.assertEqual(result.diagnostics["pairwise_value_tax_pair_count"], 3)
+        self.assertTrue(
+            result.diagnostics["pairwise_value_tax_scalar_records_only"]
+        )
+
+    def test_pairwise_value_tax_requires_methods_equal_weights_and_rank(self):
+        with self.assertRaisesRegex(ValueError, "requires methods M3K and M7K"):
+            run_multi_budget_experiment(
+                self.problem,
+                self.omp,
+                self.config,
+                ("M3K",),
+                pairwise_value_tax_audit=True,
+            )
+        unequal = MultiBudgetConfig(
+            budgets=(2, 3, 4),
+            budget_ratios=(0.25, 0.375, 0.5),
+            budget_weights=(1.0, 1.0, 2.0),
+        )
+        with self.assertRaisesRegex(ValueError, "equal budget weights"):
+            run_multi_budget_experiment(
+                self.problem,
+                self.omp,
+                unequal,
+                ("M3K", "M7K"),
+                pairwise_value_tax_audit=True,
+            )
+        with self.assertRaisesRegex(ValueError, "rank_rtol"):
+            run_multi_budget_experiment(
+                self.problem,
+                self.omp,
+                self.config,
+                ("M3K", "M7K"),
+                pairwise_value_tax_audit=True,
+                pairwise_value_tax_rank_rtol=0.0,
+            )
+
+    def test_pairwise_reduced_qr_matches_direct_fp64_oracle(self):
+        generator = torch.Generator().manual_seed(17)
+        low = torch.randn(19, 2, generator=generator, dtype=torch.float64)
+        high_prefix = torch.randn(
+            19, 2, generator=generator, dtype=torch.float64
+        )
+        high_suffix = torch.randn(
+            19, 2, generator=generator, dtype=torch.float64
+        )
+        high = torch.cat((high_prefix, high_suffix), dim=1)
+        target = torch.randn(19, 3, generator=generator, dtype=torch.float64)
+        config = MultiBudgetConfig(
+            budgets=(2, 4),
+            budget_ratios=(0.25, 0.5),
+        )
+        reduced_rows, _ = _pairwise_value_tax_records(
+            self.problem,
+            {2: low, 4: high},
+            target,
+            config,
+            {2: 0.0, 4: 0.0},
+        )
+        reduced = reduced_rows[0]
+        direct = pairwise_shared_prefix_value_tax(
+            low,
+            high_prefix,
+            high_suffix,
+            target,
+            config.epsilon,
+        ).metrics
+        for reduced_field, direct_field in (
+            ("l_from_star_sse", "l_b_star_sse"),
+            ("l_to_star_sse", "l_B_star_sse"),
+            ("l_pair_joint_star_sse", "l_shared_star_sse"),
+            ("from_directional_tax_sse", "shared_low_budget_tax_sse"),
+            ("to_directional_tax_sse", "shared_high_budget_tax_sse"),
+            ("t_obs_sse", "t_obs_sse"),
+        ):
+            self.assertAlmostEqual(
+                reduced[reduced_field], direct[direct_field], places=9
+            )
+
+    def test_pairwise_reduced_qr_handles_rank_deficient_designs(self):
+        x = torch.tensor([[1.0], [2.0], [-1.0], [0.5]], dtype=torch.float64)
+        z = torch.tensor([[0.0], [1.0], [1.0], [-1.0]], dtype=torch.float64)
+        low = torch.cat((x, x), dim=1)
+        high = torch.cat((x, x, z), dim=1)
+        target = torch.cat((2.0 * x + z, x - z), dim=1)
+        config = MultiBudgetConfig(
+            budgets=(2, 3),
+            budget_ratios=(0.25, 0.5),
+        )
+        rows, _ = _pairwise_value_tax_records(
+            self.problem,
+            {2: low, 3: high},
+            target,
+            config,
+            {2: 0.0, 3: 0.0},
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertLess(rows[0]["from_numerical_rank"], 2)
+        self.assertLess(rows[0]["to_numerical_rank"], 3)
+        self.assertTrue(rows[0]["all_metrics_finite"])
+        self.assertLessEqual(
+            rows[0]["pair_svd_identity_error_relative_target"], 1e-9
+        )
+
+    def test_pairwise_summary_and_decision_use_layer_stratified_article_bootstrap(self):
+        result = run_multi_budget_experiment(
+            self.problem,
+            self.omp,
+            self.config,
+            ("M3K", "M7K"),
+            pairwise_value_tax_audit=True,
+        )
+        records = [
+            {**row, "dataset_index": 0, "fit_seed": 0}
+            for row in result.pairwise_value_tax_records
+        ]
+        summary = _build_pairwise_value_tax_summary(records)
+        self.assertEqual(len(summary), 3)
+        self.assertTrue(
+            all(row["bootstrap_replicates"] == 10_000 for row in summary)
+        )
+        decision = _build_pairwise_value_tax_decision(
+            records,
+            [{**result.diagnostics, "fit_seed": 0}],
+            failure_count=0,
+            budget_count=3,
+            expected_unit_count=1,
+        )
+        self.assertTrue(decision["scientific_pass"])
+        self.assertEqual(len(decision["layer_decisions"]), 1)
+        self.assertTrue(decision["gates"]["svd_loss_identity_valid"])
+        self.assertTrue(decision["gates"]["all_budget_bound_valid"])
+        incomplete = _build_pairwise_value_tax_decision(
+            records[:-1],
+            [{**result.diagnostics, "fit_seed": 0}],
+            failure_count=0,
+            budget_count=3,
+            expected_unit_count=1,
+        )
+        self.assertFalse(incomplete["scientific_pass"])
+        self.assertFalse(incomplete["gates"]["record_count_complete"])
+        self.assertFalse(incomplete["gates"]["pair_count_complete_per_unit"])
 
     def test_m3k_oracles_feed_normalized_sum_and_minimax_variants(self):
         result = run_multi_budget_experiment(
@@ -714,6 +905,8 @@ class MultiBudgetRunnerTest(unittest.TestCase):
             "/share/home/22551317/Models/Qwen3-4B",
         )
         self.assertEqual(args.model_name, DEFAULT_MODEL_NAME)
+        self.assertFalse(args.pairwise_value_tax_audit)
+        self.assertEqual(args.pairwise_value_tax_rank_rtol, 1e-12)
         _validate_args(args)
 
         explicit = build_parser().parse_args(
@@ -788,6 +981,53 @@ class MultiBudgetRunnerTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "requires equal budget weights"):
             _validate_args(unequal)
+
+    def test_cli_pairwise_value_tax_audit_validates_contract(self):
+        args = build_parser().parse_args(
+            [
+                "--methods",
+                "M3K,M7K",
+                "--pairwise-value-tax-audit",
+                "--output-dir",
+                "logs/test",
+            ]
+        )
+        _validate_args(args)
+        self.assertTrue(args.pairwise_value_tax_audit)
+        missing = build_parser().parse_args(
+            [
+                "--methods",
+                "M3K",
+                "--pairwise-value-tax-audit",
+                "--output-dir",
+                "logs/test",
+            ]
+        )
+        with self.assertRaisesRegex(ValueError, "requires --methods M3K,M7K"):
+            _validate_args(missing)
+        unequal = build_parser().parse_args(
+            [
+                "--methods",
+                "M3K,M7K",
+                "--budget-weights",
+                "1,1,1,1,2",
+                "--pairwise-value-tax-audit",
+                "--output-dir",
+                "logs/test",
+            ]
+        )
+        with self.assertRaisesRegex(ValueError, "requires equal budget weights"):
+            _validate_args(unequal)
+        bad_rank = build_parser().parse_args(
+            [
+                "--pairwise-value-tax-rank-rtol",
+                "0",
+                "--output-dir",
+                "logs/test",
+            ]
+        )
+        with self.assertRaisesRegex(ValueError, "must be finite and positive"):
+            _validate_args(bad_rank)
 
     def test_representative1_selects_one_global_layer(self):
         self.assertEqual(_select_layers("representative1", [0, 3, 5, 8]), [5])

@@ -1,6 +1,7 @@
 logs/
 __pycache__/
-.vscode/
+.vscode/*
+!.vscode/ftp-sync.json
 .DS_Store
 .claude/
 data/reference_answers_cache/*ruler*

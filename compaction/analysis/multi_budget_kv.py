@@ -19,13 +19,6 @@ from compaction.analysis.dual_budget_kv import (
     solve_value_lsq,
     teacher_output,
 )
-from compaction.analysis.value_projection import (
-    DEFAULT_RANK_RTOL,
-    ProjectionOracle,
-    projection_oracle,
-)
-
-
 METHOD_NAMES = {
     "M3K": "per_budget_beta_per_budget_value",
     "M6K": "shared_beta_joint_value",
@@ -220,18 +213,6 @@ class _ReducedValueFactor:
     triangular_design: torch.Tensor
     projected_target: torch.Tensor
     orthogonal_loss: float
-
-
-@dataclass
-class _FP64ReducedValueFactor:
-    """FP64 QR reduction used only by the pairwise Value-tax oracle."""
-
-    budget: int
-    triangular_design: torch.Tensor
-    projected_target: torch.Tensor
-    orthogonal_loss: float
-    independent_oracle: ProjectionOracle
-    independent_loss: float
 
 
 def compute_budgets(
@@ -444,543 +425,188 @@ def _reduced_losses(
     return losses
 
 
-def _fp64_reduce_pairwise_designs(
+PAIRWISE_DIRECT_VALUE_SOLVER = "fp32_torch_linalg_lstsq_full_design"
+PAIRWISE_DIRECT_SOLVER_VERSION = "direct_lstsq_v1"
+
+
+def _direct_weighted_design_target(
     designs: Mapping[int, torch.Tensor],
     target: torch.Tensor,
     budgets: Sequence[int],
-    epsilon: float,
-    rank_rtol: float,
-) -> Dict[int, _FP64ReducedValueFactor]:
-    """Reduce each full Q-fit routing once without squaring its condition number."""
-
-    if not math.isfinite(float(rank_rtol)) or float(rank_rtol) <= 0.0:
-        raise ValueError("pairwise Value-tax rank_rtol must be finite and positive")
-    target64 = target.detach().double()
-    target_norm_squared = float(target64.square().sum().item())
-    factors: Dict[int, _FP64ReducedValueFactor] = {}
-    for budget in budgets:
-        design64 = designs[int(budget)].detach().double()
-        q_factor, r_factor = torch.linalg.qr(design64, mode="reduced")
-        projected = q_factor.transpose(0, 1) @ target64
-        projected_norm_squared = float(projected.square().sum().item())
-        orthogonal_loss = max(0.0, target_norm_squared - projected_norm_squared)
-        independent_oracle = projection_oracle(
-            r_factor,
-            projected,
-            epsilon,
-            rank_rtol,
-        )
-        factors[int(budget)] = _FP64ReducedValueFactor(
-            budget=int(budget),
-            triangular_design=r_factor,
-            projected_target=projected,
-            orthogonal_loss=orthogonal_loss,
-            independent_oracle=independent_oracle,
-            independent_loss=float(independent_oracle.loss_sse + orthogonal_loss),
-        )
-    return factors
-
-
-def _fit_fp64_reduced_shared_value(
-    factors: Mapping[int, _FP64ReducedValueFactor],
-    budgets: Sequence[int],
+    weights: Mapping[int, float],
     maximum_budget: int,
-    epsilon: float,
-    rank_rtol: float,
-) -> Tuple[ProjectionOracle, float]:
-    """Solve one equal-raw-sum shared-prefix oracle on cached QR factors."""
-
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[int, float]]:
     selected = tuple(int(budget) for budget in budgets)
+    raw_weights = {budget: float(weights[budget]) for budget in selected}
+    if any(
+        weight <= 0.0 or not math.isfinite(weight)
+        for weight in raw_weights.values()
+    ):
+        raise ValueError("direct LSTSQ weights must be finite and positive")
+    total = sum(raw_weights.values())
+    normalized = {
+        budget: raw_weights[budget] / total for budget in selected
+    }
     design = torch.cat(
         [
-            pad_design(factors[budget].triangular_design, int(maximum_budget))
+            math.sqrt(normalized[budget])
+            * pad_design(designs[budget].float(), int(maximum_budget))
             for budget in selected
         ],
         dim=0,
     )
-    target = torch.cat(
-        [factors[budget].projected_target for budget in selected],
+    stacked_target = torch.cat(
+        [
+            math.sqrt(normalized[budget]) * target.float()
+            for budget in selected
+        ],
         dim=0,
     )
-    oracle = projection_oracle(design, target, epsilon, rank_rtol)
-    orthogonal_loss = sum(factors[budget].orthogonal_loss for budget in selected)
-    return oracle, float(oracle.loss_sse + orthogonal_loss)
+    return design, stacked_target, normalized
 
 
-def _fp64_reduced_loss(
-    factor: _FP64ReducedValueFactor,
+def _direct_value_loss(
+    design: torch.Tensor,
+    target: torch.Tensor,
     value: torch.Tensor,
 ) -> float:
-    residual = factor.triangular_design @ value[: factor.budget]
-    residual = residual - factor.projected_target
-    return float(residual.square().sum().item() + factor.orthogonal_loss)
+    residual = design.float() @ value[: design.shape[1]].float()
+    residual = residual - target.float()
+    return float(residual.double().square().sum().item())
 
 
-def _pairwise_value_tax_records(
-    problem: MultiBudgetProblem,
-    designs: Mapping[int, torch.Tensor],
+def _direct_stationarity_relative(
+    design: torch.Tensor,
     target: torch.Tensor,
-    config: MultiBudgetConfig,
-    production_oracle_losses: Mapping[int, float],
-    rank_rtol: float = DEFAULT_RANK_RTOL,
-    factors: Optional[Mapping[int, _FP64ReducedValueFactor]] = None,
-) -> Tuple[List[Dict], Dict[str, object]]:
-    """Return all Q-fit-only fixed-routing pairwise shared-Value taxes."""
-
-    budgets = tuple(int(budget) for budget in config.budgets)
-    ratios = tuple(float(ratio) for ratio in config.budget_ratios)
-    if factors is None:
-        factors = _fp64_reduce_pairwise_designs(
-            designs,
-            target,
-            budgets,
-            config.epsilon,
-            rank_rtol,
-        )
-    target_sse = float(target.detach().double().square().sum().item())
-    scale = max(target_sse, float(config.epsilon))
-    identity_tolerance = 1e-9 * scale
-    tax_floor = 1e-12 * scale
-
-    full_oracle, full_joint_loss = _fit_fp64_reduced_shared_value(
-        factors,
-        budgets,
-        budgets[-1],
-        config.epsilon,
-        rank_rtol,
-    )
-    full_independent_loss = sum(
-        factors[budget].independent_loss for budget in budgets
-    )
-    full_joint_loss_from_parts = sum(
-        _fp64_reduced_loss(factors[budget], full_oracle.value)
-        for budget in budgets
-    )
-    full_svd_identity_error = abs(
-        full_joint_loss - full_joint_loss_from_parts
-    )
-    if full_svd_identity_error > identity_tolerance:
-        raise RuntimeError("all-budget FP64 SVD loss identity failed")
-    full_tax_raw = full_joint_loss - full_independent_loss
-    if full_tax_raw < -identity_tolerance:
-        raise RuntimeError("all-budget FP64 shared-Value tax is materially negative")
-    full_tax = max(0.0, full_tax_raw)
-
-    records: List[Dict] = []
-    for from_index, from_budget in enumerate(budgets[:-1]):
-        for to_index in range(from_index + 1, len(budgets)):
-            to_budget = budgets[to_index]
-            pair_oracle, pair_joint_loss = _fit_fp64_reduced_shared_value(
-                factors,
-                (from_budget, to_budget),
-                to_budget,
-                config.epsilon,
-                rank_rtol,
-            )
-            shared_from_loss = _fp64_reduced_loss(
-                factors[from_budget], pair_oracle.value
-            )
-            shared_to_loss = _fp64_reduced_loss(
-                factors[to_budget], pair_oracle.value
-            )
-            from_tax_raw = (
-                shared_from_loss - factors[from_budget].independent_loss
-            )
-            to_tax_raw = shared_to_loss - factors[to_budget].independent_loss
-            pair_tax_raw = pair_joint_loss - (
-                factors[from_budget].independent_loss
-                + factors[to_budget].independent_loss
-            )
-            pair_svd_identity_error = abs(
-                pair_joint_loss - shared_from_loss - shared_to_loss
-            )
-            if pair_svd_identity_error > identity_tolerance:
-                raise RuntimeError("pairwise FP64 SVD loss identity failed")
-            for label, value in (
-                ("from-budget directional tax", from_tax_raw),
-                ("to-budget directional tax", to_tax_raw),
-                ("pairwise shared-Value tax", pair_tax_raw),
-            ):
-                if value < -identity_tolerance:
-                    raise RuntimeError(f"{label} is materially negative")
-            from_tax = max(0.0, from_tax_raw)
-            to_tax = max(0.0, to_tax_raw)
-            pair_tax = max(0.0, pair_tax_raw)
-            closure_error = abs(pair_tax - from_tax - to_tax)
-            if closure_error > identity_tolerance:
-                raise RuntimeError("pairwise directional-tax closure failed")
-            bound_error = max(0.0, pair_tax - full_tax)
-            if bound_error > identity_tolerance:
-                raise RuntimeError("pairwise tax exceeds the all-budget tax")
-            independent_pair_loss = (
-                factors[from_budget].independent_loss
-                + factors[to_budget].independent_loss
-            )
-            ratio_to_all = (
-                pair_tax / full_tax
-                if full_tax > tax_floor
-                else (0.0 if pair_tax <= tax_floor else None)
-            )
-            metrics_for_finiteness = (
-                shared_from_loss,
-                shared_to_loss,
-                pair_joint_loss,
-                from_tax,
-                to_tax,
-                pair_tax,
-                full_tax,
-                closure_error,
-                bound_error,
-                pair_svd_identity_error,
-                full_svd_identity_error,
-                float(production_oracle_losses[from_budget]),
-                float(production_oracle_losses[to_budget]),
-            )
-            optional_condition_numbers = (
-                pair_oracle.condition_number,
-                factors[from_budget].independent_oracle.condition_number,
-                factors[to_budget].independent_oracle.condition_number,
-                full_oracle.condition_number,
-            )
-            records.append(
-                {
-                    "sample_id": problem.sample_id,
-                    "layer_id": problem.layer_id,
-                    "kv_head_id": problem.kv_head_id,
-                    "split": "q_fit",
-                    "from_budget_index": from_index,
-                    "to_budget_index": to_index,
-                    "from_budget_ratio": ratios[from_index],
-                    "to_budget_ratio": ratios[to_index],
-                    "from_budget_tokens": from_budget,
-                    "to_budget_tokens": to_budget,
-                    "is_adjacent": to_index == from_index + 1,
-                    "is_min_anchor": from_index == 0,
-                    "is_max_anchor": to_index == len(budgets) - 1,
-                    "is_endpoint": from_index == 0 and to_index == len(budgets) - 1,
-                    "routing_source": "per_budget_omp_beta_fixed",
-                    "joint_objective": "equal_raw_sse_sum",
-                    "projection_solver": "fp64_reduced_qr_truncated_svd",
-                    "rank_rtol": float(rank_rtol),
-                    "q_fit_row_count": int(target.shape[0]),
-                    "target_output_sse": target_sse,
-                    "l_from_star_sse": factors[from_budget].independent_loss,
-                    "l_to_star_sse": factors[to_budget].independent_loss,
-                    "production_l_from_star_sse": float(
-                        production_oracle_losses[from_budget]
-                    ),
-                    "production_l_to_star_sse": float(
-                        production_oracle_losses[to_budget]
-                    ),
-                    "production_from_solver_gap_sse": float(
-                        production_oracle_losses[from_budget]
-                        - factors[from_budget].independent_loss
-                    ),
-                    "production_to_solver_gap_sse": float(
-                        production_oracle_losses[to_budget]
-                        - factors[to_budget].independent_loss
-                    ),
-                    "l_shared_from_sse": shared_from_loss,
-                    "l_shared_to_sse": shared_to_loss,
-                    "l_pair_joint_star_sse": pair_joint_loss,
-                    "from_directional_tax_sse": from_tax,
-                    "to_directional_tax_sse": to_tax,
-                    "from_directional_tax_relative_target": from_tax / scale,
-                    "to_directional_tax_relative_target": to_tax / scale,
-                    "t_obs_sse": pair_tax,
-                    "t_norm": pair_tax / scale,
-                    "t_rel": pair_tax
-                    / max(independent_pair_loss, float(config.epsilon)),
-                    "directional_closure_error_sse": closure_error,
-                    "directional_closure_error_relative_target": closure_error
-                    / scale,
-                    "pair_svd_identity_error_sse": pair_svd_identity_error,
-                    "pair_svd_identity_error_relative_target": (
-                        pair_svd_identity_error / scale
-                    ),
-                    "pair_joint_numerical_rank": int(pair_oracle.numerical_rank),
-                    "pair_joint_rank_cutoff": float(pair_oracle.rank_cutoff),
-                    "pair_joint_sigma_max": float(pair_oracle.sigma_max),
-                    "pair_joint_sigma_min_positive": float(
-                        pair_oracle.sigma_min_positive
-                    ),
-                    "pair_joint_condition_number": pair_oracle.condition_number,
-                    "from_numerical_rank": int(
-                        factors[from_budget].independent_oracle.numerical_rank
-                    ),
-                    "from_condition_number": (
-                        factors[from_budget]
-                        .independent_oracle.condition_number
-                    ),
-                    "to_numerical_rank": int(
-                        factors[to_budget].independent_oracle.numerical_rank
-                    ),
-                    "to_condition_number": (
-                        factors[to_budget]
-                        .independent_oracle.condition_number
-                    ),
-                    "all_budget_independent_loss_sse": full_independent_loss,
-                    "all_budget_joint_loss_sse": full_joint_loss,
-                    "all_budget_tax_sse": full_tax,
-                    "all_budget_tax_relative_target": full_tax / scale,
-                    "all_budget_joint_numerical_rank": int(
-                        full_oracle.numerical_rank
-                    ),
-                    "all_budget_joint_condition_number": (
-                        full_oracle.condition_number
-                    ),
-                    "pair_to_all_tax_ratio": ratio_to_all,
-                    "all_budget_tax_bound_error_sse": bound_error,
-                    "all_budget_tax_bound_error_relative_target": bound_error
-                    / scale,
-                    "all_budget_svd_identity_error_sse": (
-                        full_svd_identity_error
-                    ),
-                    "all_budget_svd_identity_error_relative_target": (
-                        full_svd_identity_error / scale
-                    ),
-                    "qfit_only": True,
-                    "all_metrics_finite": all(
-                        math.isfinite(float(value))
-                        for value in metrics_for_finiteness
-                    )
-                    and (
-                        ratio_to_all is None
-                        or math.isfinite(float(ratio_to_all))
-                    )
-                    and all(
-                        condition is None or math.isfinite(float(condition))
-                        for condition in optional_condition_numbers
-                    ),
-                }
-            )
-
-    worst = max(records, key=lambda row: float(row["t_obs_sse"]))
-    rho_max = (
-        float(worst["t_obs_sse"]) / full_tax
-        if full_tax > tax_floor
-        else 0.0
-    )
-    for row in records:
-        row["is_worst_pair"] = (
-            int(row["from_budget_index"]) == int(worst["from_budget_index"])
-            and int(row["to_budget_index"]) == int(worst["to_budget_index"])
-        )
-        row["rho_max"] = rho_max
-        row["worst_from_budget_index"] = int(worst["from_budget_index"])
-        row["worst_to_budget_index"] = int(worst["to_budget_index"])
-
-    diagnostics = {
-        "pairwise_value_tax_audit": True,
-        "pairwise_value_tax_qfit_only": True,
-        "pairwise_value_tax_pair_count": len(records),
-        "pairwise_value_tax_expected_pair_count": len(budgets)
-        * (len(budgets) - 1)
-        // 2,
-        "pairwise_value_tax_rank_rtol": float(rank_rtol),
-        "pairwise_value_tax_projection_solver": (
-            "fp64_reduced_qr_truncated_svd"
-        ),
-        "pairwise_value_tax_all_budget_tax_sse": full_tax,
-        "pairwise_value_tax_rho_max": rho_max,
-        "pairwise_value_tax_worst_from_budget_index": int(
-            worst["from_budget_index"]
-        ),
-        "pairwise_value_tax_worst_to_budget_index": int(
-            worst["to_budget_index"]
-        ),
-        "pairwise_value_tax_max_closure_error_relative_target": max(
-            float(row["directional_closure_error_relative_target"])
-            for row in records
-        ),
-        "pairwise_value_tax_max_bound_error_relative_target": max(
-            float(row["all_budget_tax_bound_error_relative_target"])
-            for row in records
-        ),
-        "pairwise_value_tax_max_svd_identity_error_relative_target": max(
-            max(
-                float(row["pair_svd_identity_error_relative_target"]),
-                float(row["all_budget_svd_identity_error_relative_target"]),
-            )
-            for row in records
-        ),
-        "pairwise_value_tax_scalar_records_only": all(
-            not isinstance(value, torch.Tensor)
-            for row in records
-            for value in row.values()
-        ),
-    }
-    return records, diagnostics
-
-
-def _fit_fp64_reduced_normalized_shared_value(
-    factors: Mapping[int, _FP64ReducedValueFactor],
-    budgets: Sequence[int],
-    maximum_budget: int,
-    normalization_scales: Mapping[int, float],
+    value: torch.Tensor,
     epsilon: float,
-    rank_rtol: float,
-) -> Tuple[ProjectionOracle, float, Dict[int, float]]:
-    """Solve one shared Value weighted by inverse FP64 independent loss."""
+) -> float:
+    matrix = design.float()
+    residual = matrix @ value[: matrix.shape[1]].float() - target.float()
+    gradient = matrix.transpose(0, 1) @ residual
+    denominator = max(
+        float(matrix.double().norm().item())
+        * float(residual.double().norm().item()),
+        float(epsilon),
+    )
+    return float(gradient.double().norm().item()) / denominator
 
-    selected = tuple(int(budget) for budget in budgets)
-    inverse_scales = {
-        budget: 1.0 / float(normalization_scales[budget])
-        for budget in selected
-    }
-    inverse_total = sum(inverse_scales.values())
-    weights = {
-        budget: inverse_scales[budget] / inverse_total for budget in selected
-    }
-    design = torch.cat(
-        [
-            math.sqrt(weights[budget])
-            * pad_design(
-                factors[budget].triangular_design,
-                int(maximum_budget),
-            )
-            for budget in selected
-        ],
-        dim=0,
-    )
-    target = torch.cat(
-        [
-            math.sqrt(weights[budget]) * factors[budget].projected_target
-            for budget in selected
-        ],
-        dim=0,
-    )
-    oracle = projection_oracle(design, target, epsilon, rank_rtol)
-    weighted_orthogonal_loss = sum(
-        weights[budget] * factors[budget].orthogonal_loss
-        for budget in selected
-    )
-    return (
-        oracle,
-        float(oracle.loss_sse + weighted_orthogonal_loss),
+
+def _fit_direct_shared_value(
+    designs: Mapping[int, torch.Tensor],
+    target: torch.Tensor,
+    budgets: Sequence[int],
+    weights: Mapping[int, float],
+    maximum_budget: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[int, float]]:
+    design, stacked_target, normalized = _direct_weighted_design_target(
+        designs,
+        target,
+        budgets,
         weights,
+        maximum_budget,
     )
+    value = solve_value_lsq(design, stacked_target, 0.0)
+    return value, design, stacked_target, normalized
 
 
-def _pairwise_normalized_value_tax_records(
+def _pairwise_direct_value_tax_records(
     problem: MultiBudgetProblem,
     designs: Mapping[int, torch.Tensor],
     target: torch.Tensor,
     config: MultiBudgetConfig,
-    production_oracle_losses: Mapping[int, float],
-    production_normalized_weights: Mapping[int, float],
-    production_joint_value: Optional[torch.Tensor],
-    rank_rtol: float = DEFAULT_RANK_RTOL,
-    factors: Optional[Mapping[int, _FP64ReducedValueFactor]] = None,
+    independent_values: Mapping[int, torch.Tensor],
+    independent_losses: Mapping[int, float],
+    full_joint_value: torch.Tensor,
+    normalization_scales: Optional[Mapping[int, float]] = None,
 ) -> Tuple[List[Dict], Dict[str, object]]:
-    """Return matched-FP64 normalized shared-Value taxes for every pair."""
+    """Measure production FP32 direct-LSTSQ pair compatibility."""
 
+    normalized_audit = normalization_scales is not None
     budgets = tuple(int(budget) for budget in config.budgets)
     ratios = tuple(float(ratio) for ratio in config.budget_ratios)
-    if factors is None:
-        factors = _fp64_reduce_pairwise_designs(
-            designs,
-            target,
-            budgets,
-            config.epsilon,
-            rank_rtol,
-        )
-    target_sse = float(target.detach().double().square().sum().item())
+    target_sse = float(target.float().double().square().sum().item())
     target_scale = max(target_sse, float(config.epsilon))
-    raw_tolerance = 1e-9 * target_scale
-    scale_floor = float(config.epsilon) * max(target_sse, 1.0)
-    normalization_scales = {
-        budget: max(float(factors[budget].independent_loss), scale_floor)
-        for budget in budgets
-    }
-
-    (
-        full_oracle,
-        full_weighted_joint_loss,
-        full_weights,
-    ) = _fit_fp64_reduced_normalized_shared_value(
-        factors,
-        budgets,
-        budgets[-1],
-        normalization_scales,
-        config.epsilon,
-        rank_rtol,
-    )
-    full_shared_losses = {
-        budget: _fp64_reduced_loss(factors[budget], full_oracle.value)
-        for budget in budgets
-    }
-    full_weighted_loss_from_parts = sum(
-        full_weights[budget] * full_shared_losses[budget]
-        for budget in budgets
-    )
-    full_svd_identity_error = abs(
-        full_weighted_joint_loss - full_weighted_loss_from_parts
-    )
-    if full_svd_identity_error > raw_tolerance:
-        raise RuntimeError("normalized all-budget FP64 SVD loss identity failed")
-    full_directional_raw = {
-        budget: (
-            full_shared_losses[budget] - factors[budget].independent_loss
-        )
-        for budget in budgets
-    }
-    for value in full_directional_raw.values():
-        if value < -raw_tolerance:
-            raise RuntimeError(
-                "normalized all-budget directional tax is materially negative"
-            )
-    full_directional = {
-        budget: max(0.0, value)
-        for budget, value in full_directional_raw.items()
-    }
-    full_normalized_tax = sum(
-        full_directional[budget] / normalization_scales[budget]
-        for budget in budgets
-    )
-    full_weighted_independent_loss = sum(
-        full_weights[budget] * factors[budget].independent_loss
-        for budget in budgets
-    )
-    full_inverse_scale_total = sum(
-        1.0 / normalization_scales[budget] for budget in budgets
-    )
-    full_tax_from_weighted_objective = max(
-        0.0,
-        full_weighted_joint_loss - full_weighted_independent_loss,
-    ) * full_inverse_scale_total
-    full_objective_identity_error = abs(
-        full_normalized_tax - full_tax_from_weighted_objective
-    )
-    normalized_tolerance = 1e-9 * max(1.0, full_normalized_tax)
-    if full_objective_identity_error > normalized_tolerance:
-        raise RuntimeError("normalized all-budget objective identity failed")
-
-    production_full_normalized_tax: Optional[float] = None
-    production_vs_fp64_oracle_gap: Optional[float] = None
-    if production_joint_value is not None:
-        production_losses = {
-            budget: _fp64_reduced_loss(
-                factors[budget], production_joint_value.double()
-            )
+    tax_floor = 1e-12
+    if normalized_audit:
+        scales = {
+            budget: float(normalization_scales[budget])
             for budget in budgets
         }
-        production_full_normalized_tax = sum(
-            (
-                production_losses[budget]
-                - factors[budget].independent_loss
-            )
-            / normalization_scales[budget]
-            for budget in budgets
+        full_raw_weights = {
+            budget: 1.0 / scales[budget] for budget in budgets
+        }
+    else:
+        scales = {budget: 1.0 for budget in budgets}
+        full_raw_weights = {budget: 1.0 for budget in budgets}
+
+    full_design, full_target, full_weights = _direct_weighted_design_target(
+        designs,
+        target,
+        budgets,
+        full_raw_weights,
+        budgets[-1],
+    )
+    full_stationarity = _direct_stationarity_relative(
+        full_design,
+        full_target,
+        full_joint_value,
+        config.epsilon,
+    )
+    independent_stationarity = {
+        budget: _direct_stationarity_relative(
+            designs[budget],
+            target,
+            independent_values[budget],
+            config.epsilon,
         )
-        production_vs_fp64_oracle_gap = (
-            production_full_normalized_tax - full_normalized_tax
+        for budget in budgets
+    }
+    recomputed_independent_losses = {
+        budget: _direct_value_loss(
+            designs[budget], target, independent_values[budget]
         )
-    production_weight_gap_max = max(
-        abs(
-            float(production_normalized_weights.get(budget, 0.0))
-            - full_weights[budget]
+        for budget in budgets
+    }
+    baseline_identity_errors = {
+        budget: abs(
+            recomputed_independent_losses[budget]
+            - float(independent_losses[budget])
         )
+        for budget in budgets
+    }
+    full_shared_losses = {
+        budget: _direct_value_loss(
+            designs[budget], target, full_joint_value[:budget]
+        )
+        for budget in budgets
+    }
+    full_directional_signed = {
+        budget: (
+            full_shared_losses[budget]
+            - recomputed_independent_losses[budget]
+        )
+        for budget in budgets
+    }
+    full_directional_tax = {
+        budget: max(0.0, value)
+        for budget, value in full_directional_signed.items()
+    }
+    full_negative_violation = max(
+        max(0.0, -value)
+        / (scales[budget] if normalized_audit else target_scale)
+        for budget, value in full_directional_signed.items()
+    )
+    full_tax = sum(
+        full_directional_tax[budget] / scales[budget]
+        for budget in budgets
+    )
+    full_tax_signed = sum(
+        full_directional_signed[budget] / scales[budget]
+        for budget in budgets
+    )
+    full_weighted_loss = sum(
+        full_weights[budget] * full_shared_losses[budget]
         for budget in budgets
     )
 
@@ -989,252 +615,235 @@ def _pairwise_normalized_value_tax_records(
         for to_index in range(from_index + 1, len(budgets)):
             to_budget = budgets[to_index]
             pair_budgets = (from_budget, to_budget)
+            pair_raw_weights = {
+                budget: 1.0 / scales[budget] for budget in pair_budgets
+            }
             (
-                pair_oracle,
-                pair_weighted_joint_loss,
+                pair_value,
+                pair_design,
+                pair_target,
                 pair_weights,
-            ) = _fit_fp64_reduced_normalized_shared_value(
-                factors,
+            ) = _fit_direct_shared_value(
+                designs,
+                target,
                 pair_budgets,
+                pair_raw_weights,
                 to_budget,
-                normalization_scales,
-                config.epsilon,
-                rank_rtol,
             )
-            shared_from_loss = _fp64_reduced_loss(
-                factors[from_budget], pair_oracle.value
+            shared_from_loss = _direct_value_loss(
+                designs[from_budget], target, pair_value[:from_budget]
             )
-            shared_to_loss = _fp64_reduced_loss(
-                factors[to_budget], pair_oracle.value
+            shared_to_loss = _direct_value_loss(
+                designs[to_budget], target, pair_value[:to_budget]
             )
-            from_raw = shared_from_loss - factors[from_budget].independent_loss
-            to_raw = shared_to_loss - factors[to_budget].independent_loss
-            for label, value in (
-                ("from-budget normalized directional tax", from_raw),
-                ("to-budget normalized directional tax", to_raw),
-            ):
-                if value < -raw_tolerance:
-                    raise RuntimeError(f"{label} is materially negative")
-            from_tax = max(0.0, from_raw)
-            to_tax = max(0.0, to_raw)
-            from_normalized = from_tax / normalization_scales[from_budget]
-            to_normalized = to_tax / normalization_scales[to_budget]
-            pair_normalized_tax = from_normalized + to_normalized
-            pair_weighted_loss_from_parts = (
+            from_signed = (
+                shared_from_loss - recomputed_independent_losses[from_budget]
+            )
+            to_signed = (
+                shared_to_loss - recomputed_independent_losses[to_budget]
+            )
+            from_tax = max(0.0, from_signed)
+            to_tax = max(0.0, to_signed)
+            from_scaled = from_tax / scales[from_budget]
+            to_scaled = to_tax / scales[to_budget]
+            pair_tax = from_scaled + to_scaled
+            pair_tax_signed = (
+                from_signed / scales[from_budget]
+                + to_signed / scales[to_budget]
+            )
+            pair_negative_violation = max(
+                max(0.0, -from_signed)
+                / (scales[from_budget] if normalized_audit else target_scale),
+                max(0.0, -to_signed)
+                / (scales[to_budget] if normalized_audit else target_scale),
+            )
+            pair_weighted_loss = (
                 pair_weights[from_budget] * shared_from_loss
                 + pair_weights[to_budget] * shared_to_loss
             )
-            pair_svd_identity_error = abs(
-                pair_weighted_joint_loss - pair_weighted_loss_from_parts
-            )
-            if pair_svd_identity_error > raw_tolerance:
-                raise RuntimeError("normalized pairwise FP64 SVD identity failed")
-            pair_weighted_independent_loss = (
+            pair_weighted_independent = (
                 pair_weights[from_budget]
-                * factors[from_budget].independent_loss
+                * recomputed_independent_losses[from_budget]
                 + pair_weights[to_budget]
-                * factors[to_budget].independent_loss
+                * recomputed_independent_losses[to_budget]
             )
-            pair_inverse_scale_total = (
-                1.0 / normalization_scales[from_budget]
-                + 1.0 / normalization_scales[to_budget]
+            inverse_scale_total = sum(
+                1.0 / scales[budget] for budget in pair_budgets
             )
-            pair_tax_from_weighted_objective = max(
-                0.0,
-                pair_weighted_joint_loss - pair_weighted_independent_loss,
-            ) * pair_inverse_scale_total
-            closure_error = abs(
-                pair_normalized_tax - pair_tax_from_weighted_objective
-            )
-            closure_scale = max(1.0, pair_normalized_tax)
-            closure_relative = closure_error / closure_scale
-            if closure_relative > 1e-9:
-                raise RuntimeError("normalized pairwise directional closure failed")
-            bound_error = max(0.0, pair_normalized_tax - full_normalized_tax)
-            bound_scale = max(1.0, full_normalized_tax)
-            bound_relative = bound_error / bound_scale
-            if bound_relative > 1e-9:
-                raise RuntimeError(
-                    "normalized pair tax exceeds the all-budget tax"
-                )
+            pair_tax_from_objective = (
+                pair_weighted_loss - pair_weighted_independent
+            ) * inverse_scale_total
+            closure_error = abs(pair_tax_signed - pair_tax_from_objective)
+            closure_relative = closure_error / max(1.0, abs(pair_tax_signed))
+            bound_error = max(0.0, pair_tax - full_tax)
+            bound_relative = bound_error / max(1.0, full_tax)
             ratio_to_all = (
-                pair_normalized_tax / full_normalized_tax
-                if full_normalized_tax > 1e-12
-                else (0.0 if pair_normalized_tax <= 1e-12 else None)
+                pair_tax / full_tax
+                if full_tax > tax_floor
+                else (0.0 if pair_tax <= tax_floor else None)
             )
-            raw_pair_tax = from_tax + to_tax
-            finite_values = (
-                shared_from_loss,
-                shared_to_loss,
-                from_tax,
-                to_tax,
-                from_normalized,
-                to_normalized,
-                pair_normalized_tax,
-                full_normalized_tax,
-                pair_svd_identity_error,
-                full_svd_identity_error,
-                closure_relative,
-                bound_relative,
-                production_weight_gap_max,
+            pair_stationarity = _direct_stationarity_relative(
+                pair_design,
+                pair_target,
+                pair_value,
+                config.epsilon,
             )
-            optional_values = (
-                ratio_to_all,
-                production_full_normalized_tax,
-                production_vs_fp64_oracle_gap,
-                pair_oracle.condition_number,
-                full_oracle.condition_number,
-                factors[from_budget].independent_oracle.condition_number,
-                factors[to_budget].independent_oracle.condition_number,
+            common = {
+                "sample_id": problem.sample_id,
+                "layer_id": problem.layer_id,
+                "kv_head_id": problem.kv_head_id,
+                "split": "q_fit",
+                "from_budget_index": from_index,
+                "to_budget_index": to_index,
+                "from_budget_ratio": ratios[from_index],
+                "to_budget_ratio": ratios[to_index],
+                "from_budget_tokens": from_budget,
+                "to_budget_tokens": to_budget,
+                "is_adjacent": to_index == from_index + 1,
+                "is_min_anchor": from_index == 0,
+                "is_max_anchor": to_index == len(budgets) - 1,
+                "is_endpoint": (
+                    from_index == 0 and to_index == len(budgets) - 1
+                ),
+                "routing_source": "per_budget_omp_beta_fixed",
+                "value_solver": PAIRWISE_DIRECT_VALUE_SOLVER,
+                "solver_version": PAIRWISE_DIRECT_SOLVER_VERSION,
+                "solver_dtype": "float32",
+                "solver_device": str(target.device),
+                "solver_driver": "torch_linalg_lstsq_default",
+                "uses_full_routing_design": True,
+                "q_fit_row_count": int(target.shape[0]),
+                "target_output_sse": target_sse,
+                "l_from_star_sse": recomputed_independent_losses[from_budget],
+                "l_to_star_sse": recomputed_independent_losses[to_budget],
+                "l_shared_from_sse": shared_from_loss,
+                "l_shared_to_sse": shared_to_loss,
+                "from_directional_tax_signed_sse": from_signed,
+                "to_directional_tax_signed_sse": to_signed,
+                "from_directional_tax_sse": from_tax,
+                "to_directional_tax_sse": to_tax,
+                "pair_tax_signed": pair_tax_signed,
+                "pair_directional_negative_violation": pair_negative_violation,
+                "full_directional_negative_violation": full_negative_violation,
+                "from_independent_stationarity_relative": (
+                    independent_stationarity[from_budget]
+                ),
+                "to_independent_stationarity_relative": (
+                    independent_stationarity[to_budget]
+                ),
+                "pair_joint_stationarity_relative": pair_stationarity,
+                "all_budget_joint_stationarity_relative": full_stationarity,
+                "from_baseline_loss_identity_error_relative_target": (
+                    baseline_identity_errors[from_budget] / target_scale
+                ),
+                "to_baseline_loss_identity_error_relative_target": (
+                    baseline_identity_errors[to_budget] / target_scale
+                ),
+                "pair_objective_closure_error": closure_error,
+                "pair_objective_closure_error_relative_scale": (
+                    closure_relative
+                ),
+                "all_budget_tax_bound_error": bound_error,
+                "all_budget_tax_bound_error_relative_scale": bound_relative,
+                "pair_to_all_tax_ratio": ratio_to_all,
+                "rho_max": None,
+                "qfit_only": True,
+            }
+            if normalized_audit:
+                common.update(
+                    {
+                        "joint_objective": "normalized_production_m3k_loss",
+                        "normalization_source": (
+                            "production_fp32_m3k_direct_lstsq"
+                        ),
+                        "normalization_scale_floor_sse": (
+                            config.epsilon * max(target_sse, 1.0)
+                        ),
+                        "from_normalization_scale_sse": scales[from_budget],
+                        "to_normalization_scale_sse": scales[to_budget],
+                        "pair_from_normalized_weight": pair_weights[from_budget],
+                        "pair_to_normalized_weight": pair_weights[to_budget],
+                        "full_from_normalized_weight": full_weights[from_budget],
+                        "full_to_normalized_weight": full_weights[to_budget],
+                        "from_directional_normalized_regret": from_scaled,
+                        "to_directional_normalized_regret": to_scaled,
+                        "pair_normalized_tax": pair_tax,
+                        "all_budget_normalized_tax": full_tax,
+                        "all_budget_normalized_tax_signed": full_tax_signed,
+                        "pair_to_all_normalized_tax_ratio": ratio_to_all,
+                        "normalized_directional_closure_error": closure_error,
+                        "normalized_directional_closure_error_relative_scale": (
+                            closure_relative
+                        ),
+                        "all_budget_normalized_tax_bound_error": bound_error,
+                        "all_budget_normalized_tax_bound_error_relative_scale": (
+                            bound_relative
+                        ),
+                        "pair_raw_tax_sse": from_tax + to_tax,
+                        "pair_raw_tax_relative_target": (
+                            (from_tax + to_tax) / target_scale
+                        ),
+                    }
+                )
+            else:
+                independent_pair_loss = (
+                    recomputed_independent_losses[from_budget]
+                    + recomputed_independent_losses[to_budget]
+                )
+                common.update(
+                    {
+                        "joint_objective": "equal_raw_sse_sum",
+                        "l_pair_joint_sse": (
+                            shared_from_loss + shared_to_loss
+                        ),
+                        "from_directional_tax_relative_target": (
+                            from_tax / target_scale
+                        ),
+                        "to_directional_tax_relative_target": (
+                            to_tax / target_scale
+                        ),
+                        "t_obs_sse": pair_tax,
+                        "t_norm": pair_tax / target_scale,
+                        "t_rel": pair_tax
+                        / max(independent_pair_loss, config.epsilon),
+                        "directional_closure_error_sse": closure_error,
+                        "directional_closure_error_relative_target": (
+                            closure_error / target_scale
+                        ),
+                        "all_budget_independent_loss_sse": sum(
+                            recomputed_independent_losses.values()
+                        ),
+                        "all_budget_joint_loss_sse": sum(
+                            full_shared_losses.values()
+                        ),
+                        "all_budget_weighted_loss_sse": full_weighted_loss,
+                        "all_budget_tax_sse": full_tax,
+                        "all_budget_tax_signed_sse": full_tax_signed,
+                        "all_budget_tax_relative_target": (
+                            full_tax / target_scale
+                        ),
+                        "all_budget_tax_bound_error_sse": bound_error,
+                        "all_budget_tax_bound_error_relative_target": (
+                            bound_error / target_scale
+                        ),
+                    }
+                )
+            finite_values = [
+                value
+                for value in common.values()
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            ]
+            common["all_metrics_finite"] = all(
+                math.isfinite(float(value)) for value in finite_values
+            ) and (
+                ratio_to_all is None or math.isfinite(float(ratio_to_all))
             )
-            records.append(
-                {
-                    "sample_id": problem.sample_id,
-                    "layer_id": problem.layer_id,
-                    "kv_head_id": problem.kv_head_id,
-                    "split": "q_fit",
-                    "from_budget_index": from_index,
-                    "to_budget_index": to_index,
-                    "from_budget_ratio": ratios[from_index],
-                    "to_budget_ratio": ratios[to_index],
-                    "from_budget_tokens": from_budget,
-                    "to_budget_tokens": to_budget,
-                    "is_adjacent": to_index == from_index + 1,
-                    "is_min_anchor": from_index == 0,
-                    "is_max_anchor": to_index == len(budgets) - 1,
-                    "is_endpoint": (
-                        from_index == 0 and to_index == len(budgets) - 1
-                    ),
-                    "routing_source": "per_budget_omp_beta_fixed",
-                    "joint_objective": "normalized_independent_loss",
-                    "normalization_source": (
-                        "matched_fp64_independent_oracle"
-                    ),
-                    "projection_solver": (
-                        "fp64_reduced_qr_weighted_truncated_svd"
-                    ),
-                    "rank_rtol": float(rank_rtol),
-                    "q_fit_row_count": int(target.shape[0]),
-                    "target_output_sse": target_sse,
-                    "normalization_scale_floor_sse": scale_floor,
-                    "l_from_star_sse": factors[from_budget].independent_loss,
-                    "l_to_star_sse": factors[to_budget].independent_loss,
-                    "from_normalization_scale_sse": (
-                        normalization_scales[from_budget]
-                    ),
-                    "to_normalization_scale_sse": (
-                        normalization_scales[to_budget]
-                    ),
-                    "pair_from_normalized_weight": pair_weights[from_budget],
-                    "pair_to_normalized_weight": pair_weights[to_budget],
-                    "full_from_normalized_weight": full_weights[from_budget],
-                    "full_to_normalized_weight": full_weights[to_budget],
-                    "production_from_normalized_weight": float(
-                        production_normalized_weights.get(from_budget, 0.0)
-                    ),
-                    "production_to_normalized_weight": float(
-                        production_normalized_weights.get(to_budget, 0.0)
-                    ),
-                    "production_weight_gap_max": production_weight_gap_max,
-                    "production_l_from_star_sse": float(
-                        production_oracle_losses[from_budget]
-                    ),
-                    "production_l_to_star_sse": float(
-                        production_oracle_losses[to_budget]
-                    ),
-                    "l_shared_from_sse": shared_from_loss,
-                    "l_shared_to_sse": shared_to_loss,
-                    "from_directional_tax_sse": from_tax,
-                    "to_directional_tax_sse": to_tax,
-                    "pair_raw_tax_sse": raw_pair_tax,
-                    "pair_raw_tax_relative_target": raw_pair_tax
-                    / target_scale,
-                    "from_directional_normalized_regret": from_normalized,
-                    "to_directional_normalized_regret": to_normalized,
-                    "pair_normalized_tax": pair_normalized_tax,
-                    "normalized_directional_closure_error": closure_error,
-                    "normalized_directional_closure_error_relative_scale": (
-                        closure_relative
-                    ),
-                    "pair_weighted_svd_identity_error_sse": (
-                        pair_svd_identity_error
-                    ),
-                    "pair_weighted_svd_identity_error_relative_target": (
-                        pair_svd_identity_error / target_scale
-                    ),
-                    "pair_joint_numerical_rank": int(
-                        pair_oracle.numerical_rank
-                    ),
-                    "pair_joint_rank_cutoff": float(
-                        pair_oracle.rank_cutoff
-                    ),
-                    "pair_joint_sigma_max": float(pair_oracle.sigma_max),
-                    "pair_joint_sigma_min_positive": float(
-                        pair_oracle.sigma_min_positive
-                    ),
-                    "pair_joint_condition_number": (
-                        pair_oracle.condition_number
-                    ),
-                    "from_numerical_rank": int(
-                        factors[from_budget].independent_oracle.numerical_rank
-                    ),
-                    "from_condition_number": (
-                        factors[from_budget]
-                        .independent_oracle.condition_number
-                    ),
-                    "to_numerical_rank": int(
-                        factors[to_budget].independent_oracle.numerical_rank
-                    ),
-                    "to_condition_number": (
-                        factors[to_budget]
-                        .independent_oracle.condition_number
-                    ),
-                    "all_budget_normalized_tax": full_normalized_tax,
-                    "pair_to_all_normalized_tax_ratio": ratio_to_all,
-                    "all_budget_normalized_tax_bound_error": bound_error,
-                    "all_budget_normalized_tax_bound_error_relative_scale": (
-                        bound_relative
-                    ),
-                    "all_budget_weighted_svd_identity_error_sse": (
-                        full_svd_identity_error
-                    ),
-                    "all_budget_weighted_svd_identity_error_relative_target": (
-                        full_svd_identity_error / target_scale
-                    ),
-                    "all_budget_normalized_objective_identity_error": (
-                        full_objective_identity_error
-                    ),
-                    "all_budget_joint_numerical_rank": int(
-                        full_oracle.numerical_rank
-                    ),
-                    "all_budget_joint_rank_cutoff": float(
-                        full_oracle.rank_cutoff
-                    ),
-                    "all_budget_joint_condition_number": (
-                        full_oracle.condition_number
-                    ),
-                    "production_m7k_ns_full_normalized_tax": (
-                        production_full_normalized_tax
-                    ),
-                    "production_m7k_ns_vs_fp64_oracle_gap": (
-                        production_vs_fp64_oracle_gap
-                    ),
-                    "qfit_only": True,
-                    "all_metrics_finite": all(
-                        math.isfinite(float(value)) for value in finite_values
-                    )
-                    and all(
-                        value is None or math.isfinite(float(value))
-                        for value in optional_values
-                    ),
-                }
-            )
+            records.append(common)
 
-    worst = max(records, key=lambda row: float(row["pair_normalized_tax"]))
+    tax_field = "pair_normalized_tax" if normalized_audit else "t_obs_sse"
+    worst = max(records, key=lambda row: float(row[tax_field]))
     rho_max = (
-        float(worst["pair_normalized_tax"]) / full_normalized_tax
-        if full_normalized_tax > 1e-12
-        else 0.0
+        float(worst[tax_field]) / full_tax if full_tax > tax_floor else 0.0
     )
     for row in records:
         row["is_worst_pair"] = (
@@ -1244,79 +853,106 @@ def _pairwise_normalized_value_tax_records(
             == int(worst["to_budget_index"])
         )
         row["rho_max"] = rho_max
-        row["worst_from_budget_index"] = int(
-            worst["from_budget_index"]
-        )
+        row["worst_from_budget_index"] = int(worst["from_budget_index"])
         row["worst_to_budget_index"] = int(worst["to_budget_index"])
 
-    diagnostics = {
-        "pairwise_normalized_value_tax_audit": True,
-        "pairwise_normalized_value_tax_qfit_only": True,
-        "pairwise_normalized_value_tax_pair_count": len(records),
-        "pairwise_normalized_value_tax_expected_pair_count": (
-            len(budgets) * (len(budgets) - 1) // 2
-        ),
-        "pairwise_normalized_value_tax_rank_rtol": float(rank_rtol),
-        "pairwise_normalized_value_tax_projection_solver": (
-            "fp64_reduced_qr_weighted_truncated_svd"
-        ),
-        "pairwise_normalized_value_tax_normalization_source": (
-            "matched_fp64_independent_oracle"
-        ),
-        "pairwise_normalized_value_tax_all_budget_tax": (
-            full_normalized_tax
-        ),
-        "pairwise_normalized_value_tax_rho_max": rho_max,
-        "pairwise_normalized_value_tax_worst_from_budget_index": int(
+    prefix = (
+        "pairwise_normalized_value_tax"
+        if normalized_audit
+        else "pairwise_value_tax"
+    )
+    diagnostics: Dict[str, object] = {
+        f"{prefix}_audit": True,
+        f"{prefix}_qfit_only": True,
+        f"{prefix}_pair_count": len(records),
+        f"{prefix}_expected_pair_count": len(budgets)
+        * (len(budgets) - 1)
+        // 2,
+        f"{prefix}_value_solver": PAIRWISE_DIRECT_VALUE_SOLVER,
+        f"{prefix}_solver_version": PAIRWISE_DIRECT_SOLVER_VERSION,
+        f"{prefix}_all_budget_tax": full_tax,
+        f"{prefix}_rho_max": rho_max,
+        f"{prefix}_worst_from_budget_index": int(
             worst["from_budget_index"]
         ),
-        "pairwise_normalized_value_tax_worst_to_budget_index": int(
-            worst["to_budget_index"]
-        ),
-        "pairwise_normalized_value_tax_max_closure_error": max(
-            float(
-                row[
-                    "normalized_directional_closure_error_relative_scale"
-                ]
-            )
-            for row in records
-        ),
-        "pairwise_normalized_value_tax_max_bound_error": max(
-            float(
-                row[
-                    "all_budget_normalized_tax_bound_error_relative_scale"
-                ]
-            )
-            for row in records
-        ),
-        "pairwise_normalized_value_tax_max_svd_identity_error": max(
+        f"{prefix}_worst_to_budget_index": int(worst["to_budget_index"]),
+        f"{prefix}_max_stationarity_relative": max(
             max(
-                float(
-                    row[
-                        "pair_weighted_svd_identity_error_relative_target"
-                    ]
-                ),
-                float(
-                    row[
-                        "all_budget_weighted_svd_identity_error_relative_target"
-                    ]
-                ),
+                float(row["from_independent_stationarity_relative"]),
+                float(row["to_independent_stationarity_relative"]),
+                float(row["pair_joint_stationarity_relative"]),
+                float(row["all_budget_joint_stationarity_relative"]),
             )
             for row in records
         ),
-        "pairwise_normalized_value_tax_production_weight_gap_max": (
-            production_weight_gap_max
+        f"{prefix}_max_directional_negative_violation": max(
+            max(
+                float(row["pair_directional_negative_violation"]),
+                float(row["full_directional_negative_violation"]),
+            )
+            for row in records
         ),
-        "pairwise_normalized_value_tax_production_oracle_gap": (
-            production_vs_fp64_oracle_gap
+        f"{prefix}_max_closure_error": max(
+            float(row["pair_objective_closure_error_relative_scale"])
+            for row in records
         ),
-        "pairwise_normalized_value_tax_scalar_records_only": all(
+        f"{prefix}_max_bound_error": max(
+            float(row["all_budget_tax_bound_error_relative_scale"])
+            for row in records
+        ),
+        f"{prefix}_scalar_records_only": all(
             not isinstance(value, torch.Tensor)
             for row in records
             for value in row.values()
         ),
     }
+    if normalized_audit:
+        diagnostics[
+            "pairwise_normalized_value_tax_normalization_source"
+        ] = "production_fp32_m3k_direct_lstsq"
     return records, diagnostics
+
+
+def _pairwise_value_tax_records(
+    problem: MultiBudgetProblem,
+    designs: Mapping[int, torch.Tensor],
+    target: torch.Tensor,
+    config: MultiBudgetConfig,
+    independent_values: Mapping[int, torch.Tensor],
+    independent_losses: Mapping[int, float],
+    full_joint_value: torch.Tensor,
+) -> Tuple[List[Dict], Dict[str, object]]:
+    return _pairwise_direct_value_tax_records(
+        problem,
+        designs,
+        target,
+        config,
+        independent_values,
+        independent_losses,
+        full_joint_value,
+    )
+
+
+def _pairwise_normalized_value_tax_records(
+    problem: MultiBudgetProblem,
+    designs: Mapping[int, torch.Tensor],
+    target: torch.Tensor,
+    config: MultiBudgetConfig,
+    independent_values: Mapping[int, torch.Tensor],
+    independent_losses: Mapping[int, float],
+    full_joint_value: torch.Tensor,
+    normalization_scales: Mapping[int, float],
+) -> Tuple[List[Dict], Dict[str, object]]:
+    return _pairwise_direct_value_tax_records(
+        problem,
+        designs,
+        target,
+        config,
+        independent_values,
+        independent_losses,
+        full_joint_value,
+        normalization_scales,
+    )
 
 
 def fit_normalized_minimax_value(
@@ -2216,7 +1852,6 @@ def run_multi_budget_experiment(
     value_factor_audit: bool = False,
     pairwise_value_tax_audit: bool = False,
     pairwise_normalized_value_tax_audit: bool = False,
-    pairwise_value_tax_rank_rtol: float = DEFAULT_RANK_RTOL,
 ) -> MultiBudgetResult:
     """Fit multi-budget methods without allowing held-out queries into fitting."""
 
@@ -2251,16 +1886,6 @@ def run_multi_budget_experiment(
     ) != 1:
         raise ValueError(
             "pairwise normalized Value-tax audit requires equal budget weights"
-        )
-    if (
-        (pairwise_value_tax_audit or pairwise_normalized_value_tax_audit)
-        and (
-            not math.isfinite(float(pairwise_value_tax_rank_rtol))
-            or float(pairwise_value_tax_rank_rtol) <= 0.0
-        )
-    ):
-        raise ValueError(
-            "pairwise Value-tax rank_rtol must be finite and positive"
         )
     if config.budgets[-1] > problem.full_k.shape[0]:
         raise ValueError("maximum budget exceeds the FullKV token count")
@@ -2505,19 +2130,8 @@ def run_multi_budget_experiment(
         "pairwise_normalized_value_tax_qfit_only": True,
         "pairwise_normalized_value_tax_pair_count": 0,
     }
-    pairwise_factors: Optional[
-        Mapping[int, _FP64ReducedValueFactor]
-    ] = None
-    if pairwise_value_tax_audit or pairwise_normalized_value_tax_audit:
-        pairwise_factors = _fp64_reduce_pairwise_designs(
-            per_budget_design,
-            y_fit,
-            config.budgets,
-            config.epsilon,
-            pairwise_value_tax_rank_rtol,
-        )
     if pairwise_value_tax_audit:
-        report("fitting pairwise FP64 shared-Value tax oracles")
+        report("fitting pairwise production FP32 direct-LSTSQ Value taxes")
         (
             pairwise_value_tax_records,
             pairwise_value_tax_diagnostics,
@@ -2526,16 +2140,19 @@ def run_multi_budget_experiment(
             per_budget_design,
             y_fit,
             config,
+            per_budget_values,
             value_oracle_losses,
-            pairwise_value_tax_rank_rtol,
-            pairwise_factors,
+            m7_joint_value,
         )
         report(
-            "pairwise FP64 shared-Value tax oracles ready: "
+            "pairwise production FP32 direct-LSTSQ Value taxes ready: "
             f"pairs={len(pairwise_value_tax_records)}"
         )
     if pairwise_normalized_value_tax_audit:
-        report("fitting pairwise normalized FP64 shared-Value tax oracles")
+        report(
+            "fitting pairwise normalized production FP32 direct-LSTSQ "
+            "Value taxes"
+        )
         (
             pairwise_normalized_value_tax_records,
             pairwise_normalized_value_tax_diagnostics,
@@ -2544,14 +2161,14 @@ def run_multi_budget_experiment(
             per_budget_design,
             y_fit,
             config,
+            per_budget_values,
             value_oracle_losses,
-            normalized_sum_weights,
             m7_normalized_sum_value,
-            pairwise_value_tax_rank_rtol,
-            pairwise_factors,
+            value_regret_scales,
         )
         report(
-            "pairwise normalized FP64 shared-Value tax oracles ready: "
+            "pairwise normalized production FP32 direct-LSTSQ Value taxes "
+            "ready: "
             f"pairs={len(pairwise_normalized_value_tax_records)}"
         )
     report("evaluating fit and held-out records")

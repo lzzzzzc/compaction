@@ -33,7 +33,6 @@ from compaction.analysis.multi_budget_kv import (
     compute_budgets,
     run_multi_budget_experiment,
 )
-from compaction.analysis.value_projection import DEFAULT_RANK_RTOL
 
 DEFAULT_MODEL_NAME = "/share/home/22551317/Models/Qwen3-4B"
 FORBIDDEN_TENSOR_SUFFIXES = {".pt", ".pth", ".npy", ".npz"}
@@ -182,7 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Emit Q-fit-only fixed-routing taxes for every pair of budgets "
-            "using matched FP64 reduced-QR/SVD Value oracles."
+            "using the production FP32 full-design direct LSTSQ solver."
         ),
     )
     parser.add_argument(
@@ -190,14 +189,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Emit Q-fit-only normalized M3K--M7K-NS taxes for every pair "
-            "using matched FP64 independent-loss scales."
+            "using production FP32 M3K losses and direct LSTSQ fits."
         ),
-    )
-    parser.add_argument(
-        "--pairwise-value-tax-rank-rtol",
-        type=float,
-        default=DEFAULT_RANK_RTOL,
-        help="Relative singular-value cutoff for the FP64 pairwise oracle.",
     )
     parser.add_argument("--system-prompt", default=None)
     parser.add_argument("--max-model-len", type=int, default=None)
@@ -907,11 +900,13 @@ PAIRWISE_VALUE_TAX_SUMMARY_METRICS = (
     "pair_to_all_tax_ratio",
     "all_budget_tax_relative_target",
     "directional_closure_error_relative_target",
-    "pair_svd_identity_error_relative_target",
-    "all_budget_svd_identity_error_relative_target",
     "all_budget_tax_bound_error_relative_target",
-    "pair_joint_numerical_rank",
-    "pair_joint_condition_number",
+    "pair_directional_negative_violation",
+    "full_directional_negative_violation",
+    "from_independent_stationarity_relative",
+    "to_independent_stationarity_relative",
+    "pair_joint_stationarity_relative",
+    "all_budget_joint_stationarity_relative",
 )
 
 
@@ -1062,14 +1057,13 @@ PAIRWISE_NORMALIZED_VALUE_TAX_SUMMARY_METRICS = (
     "all_budget_normalized_tax",
     "pair_raw_tax_relative_target",
     "normalized_directional_closure_error_relative_scale",
-    "pair_weighted_svd_identity_error_relative_target",
-    "all_budget_weighted_svd_identity_error_relative_target",
     "all_budget_normalized_tax_bound_error_relative_scale",
-    "production_m7k_ns_full_normalized_tax",
-    "production_m7k_ns_vs_fp64_oracle_gap",
-    "production_weight_gap_max",
-    "pair_joint_numerical_rank",
-    "pair_joint_condition_number",
+    "pair_directional_negative_violation",
+    "full_directional_negative_violation",
+    "from_independent_stationarity_relative",
+    "to_independent_stationarity_relative",
+    "pair_joint_stationarity_relative",
+    "all_budget_joint_stationarity_relative",
 )
 
 
@@ -1095,8 +1089,10 @@ def _build_pairwise_value_tax_decision(
 ) -> Dict:
     """Validate pairwise artifacts and classify layer-level concentration."""
 
-    closure_threshold = 1e-9
-    bound_threshold = 1e-9
+    closure_threshold = 1e-6
+    bound_threshold = 1e-6
+    stationarity_threshold = 1e-5
+    dominance_threshold = 1e-6
     expected_pairs = int(budget_count) * (int(budget_count) - 1) // 2
     unit_fields = ("sample_id", "fit_seed", "layer_id", "kv_head_id")
     unit_rows: Dict[Tuple, Mapping] = {}
@@ -1117,18 +1113,54 @@ def _build_pairwise_value_tax_decision(
         ),
         default=0.0,
     )
-    maximum_svd_identity_error = max(
+    maximum_stationarity = max(
         (
             max(
-                float(row["pair_svd_identity_error_relative_target"]),
-                float(row["all_budget_svd_identity_error_relative_target"]),
+                float(row["from_independent_stationarity_relative"]),
+                float(row["to_independent_stationarity_relative"]),
+                float(row["pair_joint_stationarity_relative"]),
+                float(row["all_budget_joint_stationarity_relative"]),
             )
             for row in records
         ),
         default=0.0,
     )
-    rank_conventions = {
-        (str(row["projection_solver"]), float(row["rank_rtol"]))
+    maximum_negative_violation = max(
+        (
+            max(
+                float(row["pair_directional_negative_violation"]),
+                float(row["full_directional_negative_violation"]),
+            )
+            for row in records
+        ),
+        default=0.0,
+    )
+    maximum_baseline_identity_error = max(
+        (
+            max(
+                float(
+                    row[
+                        "from_baseline_loss_identity_error_relative_target"
+                    ]
+                ),
+                float(
+                    row[
+                        "to_baseline_loss_identity_error_relative_target"
+                    ]
+                ),
+            )
+            for row in records
+        ),
+        default=0.0,
+    )
+    solver_conventions = {
+        (
+            str(row["value_solver"]),
+            str(row["solver_version"]),
+            str(row["solver_dtype"]),
+            str(row["solver_driver"]),
+            bool(row["uses_full_routing_design"]),
+        )
         for row in records
     }
     routing_conventions = {
@@ -1167,19 +1199,28 @@ def _build_pairwise_value_tax_decision(
         "all_metrics_finite": all(
             bool(row.get("all_metrics_finite", False)) for row in records
         ),
-        "directional_tax_nonnegative": all(
-            float(row["from_directional_tax_sse"]) >= 0.0
-            and float(row["to_directional_tax_sse"]) >= 0.0
-            and float(row["t_obs_sse"]) >= 0.0
-            for row in records
+        "m3k_dominance_valid": (
+            maximum_negative_violation <= dominance_threshold
+        ),
+        "m3k_baseline_identity_valid": (
+            maximum_baseline_identity_error <= closure_threshold
         ),
         "directional_closure_valid": maximum_closure <= closure_threshold,
-        "svd_loss_identity_valid": (
-            maximum_svd_identity_error <= closure_threshold
+        "normal_equation_stationarity_valid": (
+            maximum_stationarity <= stationarity_threshold
         ),
         "all_budget_bound_valid": maximum_bound_error <= bound_threshold,
         "qfit_only": all(bool(row.get("qfit_only", False)) for row in records),
-        "rank_convention_unique": len(rank_conventions) == 1,
+        "direct_solver_convention_unique": solver_conventions
+        == {
+            (
+                "fp32_torch_linalg_lstsq_full_design",
+                "direct_lstsq_v1",
+                "float32",
+                "torch_linalg_lstsq_default",
+                True,
+            )
+        },
         "routing_convention_unique": routing_conventions
         == {("per_budget_omp_beta_fixed", expected_joint_objective)}
         and all(
@@ -1282,7 +1323,10 @@ def _build_pairwise_value_tax_decision(
         "gates": gates,
         "thresholds": {
             "directional_closure_relative_target_max": closure_threshold,
-            "svd_loss_identity_relative_target_max": closure_threshold,
+            "directional_negative_violation_max": dominance_threshold,
+            "normal_equation_stationarity_relative_max": (
+                stationarity_threshold
+            ),
             "all_budget_bound_relative_target_max": bound_threshold,
             "single_pair_concentrated_rho_min": 0.75,
             "diffuse_multi_budget_rho_max": 0.50,
@@ -1294,13 +1338,27 @@ def _build_pairwise_value_tax_decision(
             "expected_unit_count": int(expected_unit_count),
             "expected_pairs_per_unit": expected_pairs,
             "maximum_directional_closure_error_relative_target": maximum_closure,
-            "maximum_svd_loss_identity_error_relative_target": (
-                maximum_svd_identity_error
+            "maximum_directional_negative_violation": (
+                maximum_negative_violation
+            ),
+            "maximum_m3k_baseline_loss_identity_error_relative_target": (
+                maximum_baseline_identity_error
+            ),
+            "maximum_normal_equation_stationarity_relative": (
+                maximum_stationarity
             ),
             "maximum_all_budget_bound_error_relative_target": maximum_bound_error,
-            "rank_conventions": [
-                {"projection_solver": solver, "rank_rtol": rank_rtol}
-                for solver, rank_rtol in sorted(rank_conventions)
+            "solver_conventions": [
+                {
+                    "value_solver": solver,
+                    "solver_version": version,
+                    "solver_dtype": dtype,
+                    "solver_driver": driver,
+                    "uses_full_routing_design": full_design,
+                }
+                for solver, version, dtype, driver, full_design in sorted(
+                    solver_conventions
+                )
             ],
         },
         "layer_decisions": layer_decisions,
@@ -1318,7 +1376,7 @@ def _build_pairwise_normalized_value_tax_decision(
     budget_count: int,
     expected_unit_count: int,
 ) -> Dict:
-    """Validate matched-FP64 normalized pairwise compatibility artifacts."""
+    """Validate production FP32 direct-LSTSQ normalized artifacts."""
 
     aliases = [
         {
@@ -1333,12 +1391,6 @@ def _build_pairwise_normalized_value_tax_decision(
             "directional_closure_error_relative_target": row[
                 "normalized_directional_closure_error_relative_scale"
             ],
-            "pair_svd_identity_error_relative_target": row[
-                "pair_weighted_svd_identity_error_relative_target"
-            ],
-            "all_budget_svd_identity_error_relative_target": row[
-                "all_budget_weighted_svd_identity_error_relative_target"
-            ],
             "all_budget_tax_bound_error_relative_target": row[
                 "all_budget_normalized_tax_bound_error_relative_scale"
             ],
@@ -1351,7 +1403,7 @@ def _build_pairwise_normalized_value_tax_decision(
         failure_count,
         budget_count,
         expected_unit_count,
-        expected_joint_objective="normalized_independent_loss",
+        expected_joint_objective="normalized_production_m3k_loss",
         bootstrap_seed_base=60_000,
     )
     normalization_sources = {
@@ -1395,7 +1447,7 @@ def _build_pairwise_normalized_value_tax_decision(
             abs_tol=1e-15,
         )
     decision["gates"]["normalization_convention_unique"] = (
-        normalization_sources == {"matched_fp64_independent_oracle"}
+        normalization_sources == {"production_fp32_m3k_direct_lstsq"}
         and all(float(row["from_normalization_scale_sse"]) > 0.0 for row in records)
         and all(float(row["to_normalization_scale_sse"]) > 0.0 for row in records)
     )
@@ -1416,18 +1468,20 @@ def _build_pairwise_normalized_value_tax_decision(
     )
     decision["claim_boundary"] = (
         "Q-fit-only fixed-OMP, per-budget-beta normalized shared-Value "
-        "compatibility using matched FP64 independent-loss scales; not "
+        "compatibility using production FP32 M3K loss scales and full-design "
+        "direct LSTSQ; not "
         "regularization, held-out, QA, perplexity, or decode."
     )
     decision["interpretation_note"] = (
         "Normalized pair taxes overlap and must not be summed to explain the "
-        "normalized all-budget tax. Production M7K-NS gaps are diagnostics "
-        "only and do not define the matched FP64 denominator."
+        "normalized all-budget tax. This audit measures the production FP32 "
+        "direct-LSTSQ solver contract, not an exact pseudoinverse oracle."
     )
     decision["thresholds"] = {
-        "normalized_directional_closure_relative_scale_max": 1e-9,
-        "weighted_svd_identity_relative_target_max": 1e-9,
-        "normalized_all_budget_bound_relative_scale_max": 1e-9,
+        "normalized_directional_closure_relative_scale_max": 1e-6,
+        "directional_negative_violation_max": 1e-6,
+        "normal_equation_stationarity_relative_max": 1e-5,
+        "normalized_all_budget_bound_relative_scale_max": 1e-6,
         "single_pair_concentrated_rho_min": 0.75,
         "diffuse_multi_budget_rho_max": 0.50,
     }
@@ -1435,9 +1489,6 @@ def _build_pairwise_normalized_value_tax_decision(
     observed[
         "maximum_normalized_directional_closure_error_relative_scale"
     ] = observed.pop("maximum_directional_closure_error_relative_target")
-    observed[
-        "maximum_weighted_svd_identity_error_relative_target"
-    ] = observed.pop("maximum_svd_loss_identity_error_relative_target")
     observed[
         "maximum_normalized_all_budget_bound_error_relative_scale"
     ] = observed.pop("maximum_all_budget_bound_error_relative_target")
@@ -1500,13 +1551,6 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError(
             "--pairwise-normalized-value-tax-audit requires equal "
             "budget weights"
-        )
-    if (
-        not math.isfinite(float(args.pairwise_value_tax_rank_rtol))
-        or float(args.pairwise_value_tax_rank_rtol) <= 0.0
-    ):
-        raise ValueError(
-            "--pairwise-value-tax-rank-rtol must be finite and positive"
         )
     if args.questions_per_article <= 0:
         raise ValueError("questions_per_article must be positive")
@@ -2114,9 +2158,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             pairwise_normalized_value_tax_audit=(
                                 args.pairwise_normalized_value_tax_audit
                             ),
-                            pairwise_value_tax_rank_rtol=(
-                                args.pairwise_value_tax_rank_rtol
-                            ),
                             progress=lambda message, prefix=fit_prefix: _progress(
                                 f"{prefix} {message}"
                             ),
@@ -2429,12 +2470,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "pairwise_value_tax_summary_record_count": len(
             pairwise_value_tax_summary
         ),
-        "pairwise_value_tax_rank_rtol": float(
-            args.pairwise_value_tax_rank_rtol
+        "pairwise_value_tax_value_solver": (
+            "fp32_torch_linalg_lstsq_full_design"
         ),
-        "pairwise_value_tax_projection_solver": (
-            "fp64_reduced_qr_truncated_svd"
-        ),
+        "pairwise_value_tax_solver_version": "direct_lstsq_v1",
         "pairwise_value_tax_scientific_pass": bool(
             pairwise_value_tax_decision.get("scientific_pass", False)
         ),
@@ -2463,14 +2502,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "pairwise_normalized_value_tax_summary_record_count": len(
             pairwise_normalized_value_tax_summary
         ),
-        "pairwise_normalized_value_tax_rank_rtol": float(
-            args.pairwise_value_tax_rank_rtol
+        "pairwise_normalized_value_tax_value_solver": (
+            "fp32_torch_linalg_lstsq_full_design"
         ),
-        "pairwise_normalized_value_tax_projection_solver": (
-            "fp64_reduced_qr_weighted_truncated_svd"
-        ),
+        "pairwise_normalized_value_tax_solver_version": "direct_lstsq_v1",
         "pairwise_normalized_value_tax_normalization_source": (
-            "matched_fp64_independent_oracle"
+            "production_fp32_m3k_direct_lstsq"
         ),
         "pairwise_normalized_value_tax_scientific_pass": bool(
             pairwise_normalized_value_tax_decision.get(

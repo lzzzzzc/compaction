@@ -2,7 +2,6 @@ import math
 import inspect
 import tempfile
 import unittest
-from dataclasses import replace
 from unittest.mock import patch
 from pathlib import Path
 
@@ -30,15 +29,10 @@ from compaction.analysis.multi_budget_kv import (
     fit_value_oracles,
     run_multi_budget_experiment,
     teacher_lse,
-    _fp64_reduce_pairwise_designs,
     _pairwise_normalized_value_tax_records,
     _pairwise_value_tax_records,
     _validate_value_factor_pair,
     _value_factor_metrics,
-)
-from compaction.analysis.value_projection import (
-    pairwise_shared_prefix_value_tax,
-    projection_oracle,
 )
 from scripts.run_multi_budget_kv import (
     DEFAULT_MODEL_NAME,
@@ -349,6 +343,20 @@ class MultiBudgetKVTest(unittest.TestCase):
             1e-6,
         )
 
+    def _direct_pair_inputs(self, designs, target, config):
+        values, losses, scales, weights = fit_value_oracles(
+            designs, target, config
+        )
+        raw_value = fit_joint_value(designs, target, config)
+        normalized_value = fit_joint_value_with_weights(
+            designs,
+            target,
+            config.budgets,
+            tuple(weights[budget] for budget in config.budgets),
+            0.0,
+        )
+        return values, losses, scales, raw_value, normalized_value
+
     def test_pairwise_value_tax_audit_emits_all_pairs_and_closes(self):
         result = run_multi_budget_experiment(
             self.problem,
@@ -367,6 +375,16 @@ class MultiBudgetKVTest(unittest.TestCase):
             self.assertEqual(row["split"], "q_fit")
             self.assertTrue(row["qfit_only"])
             self.assertEqual(row["q_fit_row_count"], self.q_fit.shape[0])
+            self.assertAlmostEqual(
+                row["l_from_star_sse"],
+                result.value_oracle_losses[row["from_budget_tokens"]],
+                places=6,
+            )
+            self.assertAlmostEqual(
+                row["l_to_star_sse"],
+                result.value_oracle_losses[row["to_budget_tokens"]],
+                places=6,
+            )
             self.assertGreaterEqual(row["from_directional_tax_sse"], 0.0)
             self.assertGreaterEqual(row["to_directional_tax_sse"], 0.0)
             self.assertAlmostEqual(
@@ -380,9 +398,12 @@ class MultiBudgetKVTest(unittest.TestCase):
                 row["all_budget_tax_sse"]
                 + 1e-9 * max(row["target_output_sse"], self.config.epsilon),
             )
-            self.assertLessEqual(
-                row["pair_svd_identity_error_relative_target"], 1e-9
+            self.assertEqual(
+                row["value_solver"],
+                "fp32_torch_linalg_lstsq_full_design",
             )
+            self.assertTrue(row["uses_full_routing_design"])
+            self.assertNotIn("pair_joint_numerical_rank", row)
             self.assertFalse(
                 any(isinstance(value, torch.Tensor) for value in row.values())
             )
@@ -391,7 +412,7 @@ class MultiBudgetKVTest(unittest.TestCase):
             result.diagnostics["pairwise_value_tax_scalar_records_only"]
         )
 
-    def test_pairwise_value_tax_requires_methods_equal_weights_and_rank(self):
+    def test_pairwise_value_tax_requires_methods_and_equal_weights(self):
         with self.assertRaisesRegex(ValueError, "requires methods M3K and M7K"):
             run_multi_budget_experiment(
                 self.problem,
@@ -413,17 +434,7 @@ class MultiBudgetKVTest(unittest.TestCase):
                 ("M3K", "M7K"),
                 pairwise_value_tax_audit=True,
             )
-        with self.assertRaisesRegex(ValueError, "rank_rtol"):
-            run_multi_budget_experiment(
-                self.problem,
-                self.omp,
-                self.config,
-                ("M3K", "M7K"),
-                pairwise_value_tax_audit=True,
-                pairwise_value_tax_rank_rtol=0.0,
-            )
-
-    def test_pairwise_reduced_qr_matches_direct_fp64_oracle(self):
+    def test_pairwise_raw_matches_explicit_fp32_direct_lstsq(self):
         generator = torch.Generator().manual_seed(17)
         low = torch.randn(19, 2, generator=generator, dtype=torch.float64)
         high_prefix = torch.randn(
@@ -438,56 +449,45 @@ class MultiBudgetKVTest(unittest.TestCase):
             budgets=(2, 4),
             budget_ratios=(0.25, 0.5),
         )
-        reduced_rows, _ = _pairwise_value_tax_records(
-            self.problem,
-            {2: low, 4: high},
-            target,
-            config,
-            {2: 0.0, 4: 0.0},
-        )
-        reduced = reduced_rows[0]
-        direct = pairwise_shared_prefix_value_tax(
-            low,
-            high_prefix,
-            high_suffix,
-            target,
-            config.epsilon,
-        ).metrics
-        for reduced_field, direct_field in (
-            ("l_from_star_sse", "l_b_star_sse"),
-            ("l_to_star_sse", "l_B_star_sse"),
-            ("l_pair_joint_star_sse", "l_shared_star_sse"),
-            ("from_directional_tax_sse", "shared_low_budget_tax_sse"),
-            ("to_directional_tax_sse", "shared_high_budget_tax_sse"),
-            ("t_obs_sse", "t_obs_sse"),
-        ):
-            self.assertAlmostEqual(
-                reduced[reduced_field], direct[direct_field], places=9
-            )
-
-    def test_pairwise_reduced_qr_handles_rank_deficient_designs(self):
-        x = torch.tensor([[1.0], [2.0], [-1.0], [0.5]], dtype=torch.float64)
-        z = torch.tensor([[0.0], [1.0], [1.0], [-1.0]], dtype=torch.float64)
-        low = torch.cat((x, x), dim=1)
-        high = torch.cat((x, x, z), dim=1)
-        target = torch.cat((2.0 * x + z, x - z), dim=1)
-        config = MultiBudgetConfig(
-            budgets=(2, 3),
-            budget_ratios=(0.25, 0.5),
+        designs = {2: low, 4: high}
+        values, losses, _, raw_value, _ = self._direct_pair_inputs(
+            designs, target, config
         )
         rows, _ = _pairwise_value_tax_records(
             self.problem,
-            {2: low, 3: high},
+            designs,
             target,
             config,
-            {2: 0.0, 3: 0.0},
+            values,
+            losses,
+            raw_value,
         )
-        self.assertEqual(len(rows), 1)
-        self.assertLess(rows[0]["from_numerical_rank"], 2)
-        self.assertLess(rows[0]["to_numerical_rank"], 3)
-        self.assertTrue(rows[0]["all_metrics_finite"])
-        self.assertLessEqual(
-            rows[0]["pair_svd_identity_error_relative_target"], 1e-9
+        explicit_design = torch.cat(
+            (math.sqrt(0.5) * pad_design(low.float(), 4),
+             math.sqrt(0.5) * high.float()),
+            dim=0,
+        )
+        explicit_target = torch.cat(
+            (math.sqrt(0.5) * target.float(),
+             math.sqrt(0.5) * target.float()),
+            dim=0,
+        )
+        explicit_value = torch.linalg.lstsq(
+            explicit_design, explicit_target
+        ).solution
+        explicit_low_loss = float(
+            (low.float() @ explicit_value[:2] - target.float())
+            .double().square().sum().item()
+        )
+        explicit_high_loss = float(
+            (high.float() @ explicit_value - target.float())
+            .double().square().sum().item()
+        )
+        self.assertAlmostEqual(
+            rows[0]["l_shared_from_sse"], explicit_low_loss, places=5
+        )
+        self.assertAlmostEqual(
+            rows[0]["l_shared_to_sse"], explicit_high_loss, places=5
         )
 
     def test_pairwise_summary_and_decision_use_layer_stratified_article_bootstrap(self):
@@ -516,7 +516,9 @@ class MultiBudgetKVTest(unittest.TestCase):
         )
         self.assertTrue(decision["scientific_pass"])
         self.assertEqual(len(decision["layer_decisions"]), 1)
-        self.assertTrue(decision["gates"]["svd_loss_identity_valid"])
+        self.assertTrue(
+            decision["gates"]["direct_solver_convention_unique"]
+        )
         self.assertTrue(decision["gates"]["all_budget_bound_valid"])
         incomplete = _build_pairwise_value_tax_decision(
             records[:-1],
@@ -528,6 +530,34 @@ class MultiBudgetKVTest(unittest.TestCase):
         self.assertFalse(incomplete["scientific_pass"])
         self.assertFalse(incomplete["gates"]["record_count_complete"])
         self.assertFalse(incomplete["gates"]["pair_count_complete_per_unit"])
+        dominance_bad = [dict(row) for row in records]
+        dominance_bad[0]["pair_directional_negative_violation"] = 1e-3
+        dominance_decision = _build_pairwise_value_tax_decision(
+            dominance_bad,
+            [{**result.diagnostics, "fit_seed": 0}],
+            failure_count=0,
+            budget_count=3,
+            expected_unit_count=1,
+        )
+        self.assertFalse(dominance_decision["scientific_pass"])
+        self.assertFalse(
+            dominance_decision["gates"]["m3k_dominance_valid"]
+        )
+        stationarity_bad = [dict(row) for row in records]
+        stationarity_bad[0]["pair_joint_stationarity_relative"] = 1e-3
+        stationarity_decision = _build_pairwise_value_tax_decision(
+            stationarity_bad,
+            [{**result.diagnostics, "fit_seed": 0}],
+            failure_count=0,
+            budget_count=3,
+            expected_unit_count=1,
+        )
+        self.assertFalse(stationarity_decision["scientific_pass"])
+        self.assertFalse(
+            stationarity_decision["gates"][
+                "normal_equation_stationarity_valid"
+            ]
+        )
 
     def test_pairwise_normalized_value_tax_emits_all_pairs_and_closes(self):
         result = run_multi_budget_experiment(
@@ -541,10 +571,17 @@ class MultiBudgetKVTest(unittest.TestCase):
         self.assertEqual(len(records), 3)
         self.assertEqual(result.pairwise_value_tax_records, [])
         for row in records:
-            self.assertEqual(row["joint_objective"], "normalized_independent_loss")
+            self.assertEqual(
+                row["joint_objective"], "normalized_production_m3k_loss"
+            )
             self.assertEqual(
                 row["normalization_source"],
-                "matched_fp64_independent_oracle",
+                "production_fp32_m3k_direct_lstsq",
+            )
+            self.assertAlmostEqual(
+                row["l_from_star_sse"],
+                result.value_oracle_losses[row["from_budget_tokens"]],
+                places=6,
             )
             self.assertGreaterEqual(
                 row["from_directional_normalized_regret"], 0.0
@@ -572,7 +609,7 @@ class MultiBudgetKVTest(unittest.TestCase):
             ]
         )
 
-    def test_pairwise_normalized_audit_validates_methods_weights_and_rank(self):
+    def test_pairwise_normalized_audit_validates_methods_and_weights(self):
         with self.assertRaisesRegex(ValueError, "requires methods M3K and M7K-NS"):
             run_multi_budget_experiment(
                 self.problem,
@@ -594,15 +631,6 @@ class MultiBudgetKVTest(unittest.TestCase):
                 ("M3K", "M7K-NS"),
                 pairwise_normalized_value_tax_audit=True,
             )
-        with self.assertRaisesRegex(ValueError, "rank_rtol"):
-            run_multi_budget_experiment(
-                self.problem,
-                self.omp,
-                self.config,
-                ("M3K", "M7K-NS"),
-                pairwise_normalized_value_tax_audit=True,
-                pairwise_value_tax_rank_rtol=0.0,
-            )
 
     def test_five_budget_normalized_audit_emits_ten_pairs(self):
         config = MultiBudgetConfig(
@@ -618,11 +646,12 @@ class MultiBudgetKVTest(unittest.TestCase):
         )
         self.assertEqual(len(result.pairwise_normalized_value_tax_records), 10)
 
-    def test_pairwise_normalized_audit_reuses_raw_factors_when_both_enabled(self):
-        with patch(
-            "compaction.analysis.multi_budget_kv._fp64_reduce_pairwise_designs",
-            wraps=_fp64_reduce_pairwise_designs,
-        ) as reduction:
+    def test_pairwise_audits_do_not_call_qr_or_svd(self):
+        with patch.object(
+            torch.linalg, "qr", side_effect=AssertionError("unexpected QR")
+        ), patch.object(
+            torch.linalg, "svd", side_effect=AssertionError("unexpected SVD")
+        ):
             result = run_multi_budget_experiment(
                 self.problem,
                 self.omp,
@@ -631,24 +660,18 @@ class MultiBudgetKVTest(unittest.TestCase):
                 pairwise_value_tax_audit=True,
                 pairwise_normalized_value_tax_audit=True,
             )
-        reduction.assert_called_once()
         self.assertEqual(len(result.pairwise_value_tax_records), 3)
         self.assertEqual(len(result.pairwise_normalized_value_tax_records), 3)
-        raw_ranks = {
-            (row["from_budget_index"], row["to_budget_index"]): (
-                row["from_numerical_rank"],
-                row["to_numerical_rank"],
+        self.assertTrue(
+            all(
+                row["value_solver"]
+                == "fp32_torch_linalg_lstsq_full_design"
+                for row in result.pairwise_value_tax_records
+                + result.pairwise_normalized_value_tax_records
             )
-            for row in result.pairwise_value_tax_records
-        }
-        for row in result.pairwise_normalized_value_tax_records:
-            key = (row["from_budget_index"], row["to_budget_index"])
-            self.assertEqual(
-                (row["from_numerical_rank"], row["to_numerical_rank"]),
-                raw_ranks[key],
-            )
+        )
 
-    def test_pairwise_normalized_reduced_qr_matches_direct_fp64_oracle(self):
+    def test_pairwise_normalized_matches_explicit_fp32_direct_lstsq(self):
         generator = torch.Generator().manual_seed(29)
         low = torch.randn(17, 2, generator=generator, dtype=torch.float64)
         high = torch.randn(17, 4, generator=generator, dtype=torch.float64)
@@ -657,14 +680,19 @@ class MultiBudgetKVTest(unittest.TestCase):
             budgets=(2, 4),
             budget_ratios=(0.25, 0.5),
         )
+        designs = {2: low, 4: high}
+        values, losses, scales, _, normalized_value = self._direct_pair_inputs(
+            designs, target, config
+        )
         rows, _ = _pairwise_normalized_value_tax_records(
             self.problem,
-            {2: low, 4: high},
+            designs,
             target,
             config,
-            {2: 0.0, 4: 0.0},
-            {2: 0.5, 4: 0.5},
-            None,
+            values,
+            losses,
+            normalized_value,
+            scales,
         )
         row = rows[0]
         scales = (
@@ -688,209 +716,207 @@ class MultiBudgetKVTest(unittest.TestCase):
             ),
             dim=0,
         )
-        direct = pairwise_shared_prefix_value_tax(
-            low,
-            high[:, :2],
-            high[:, 2:],
-            target,
-            config.epsilon,
-        ).metrics
-        weighted_oracle = projection_oracle(
-            direct_design,
-            direct_target,
-            config.epsilon,
-        )
+        weighted_value = torch.linalg.lstsq(
+            direct_design.float(), direct_target.float()
+        ).solution
         shared_low = float(
-            (low @ weighted_oracle.value[:2] - target).square().sum().item()
+            (low.float() @ weighted_value[:2] - target.float())
+            .double().square().sum().item()
         )
         shared_high = float(
-            (high @ weighted_oracle.value - target).square().sum().item()
+            (high.float() @ weighted_value - target.float())
+            .double().square().sum().item()
         )
         direct_normalized_tax = (
-            (shared_low - direct["l_b_star_sse"]) / scales[0]
-            + (shared_high - direct["l_B_star_sse"]) / scales[1]
+            (shared_low - losses[2]) / scales[0]
+            + (shared_high - losses[4]) / scales[1]
         )
         self.assertAlmostEqual(
-            row["pair_normalized_tax"], direct_normalized_tax, places=9
+            row["pair_tax_signed"], direct_normalized_tax, places=5
         )
 
     def test_pairwise_normalized_zero_conflict_and_suffix_absorption(self):
-        x = torch.tensor([[1.0], [0.0]], dtype=torch.float64)
-        z = torch.tensor([[0.0], [1.0]], dtype=torch.float64)
+        x = torch.tensor([[1.0], [0.0], [0.0]], dtype=torch.float64)
+        z = torch.tensor([[0.0], [1.0], [0.0]], dtype=torch.float64)
+        w = torch.tensor([[0.0], [0.0], [1.0]], dtype=torch.float64)
         config = MultiBudgetConfig(
             budgets=(1, 2),
             budget_ratios=(0.25, 0.5),
         )
         for high, target in (
-            (torch.cat((x, z), dim=1), 2.0 * x),
-            (torch.cat((2.0 * x, x), dim=1), x),
+            (torch.cat((x, z), dim=1), 2.0 * x + w),
+            (torch.cat((2.0 * x, x), dim=1), x + w),
         ):
+            designs = {1: x, 2: high}
+            values, losses, scales, _, normalized_value = (
+                self._direct_pair_inputs(designs, target, config)
+            )
             rows, _ = _pairwise_normalized_value_tax_records(
                 self.problem,
-                {1: x, 2: high},
+                designs,
                 target,
                 config,
-                {1: 0.0, 2: 0.0},
-                {1: 0.5, 2: 0.5},
-                None,
+                values,
+                losses,
+                normalized_value,
+                scales,
             )
-            self.assertLessEqual(rows[0]["pair_normalized_tax"], 1e-8)
+            self.assertLessEqual(rows[0]["pair_normalized_tax"], 1e-5)
             self.assertLessEqual(
-                rows[0]["all_budget_normalized_tax"], 1e-8
+                rows[0]["all_budget_normalized_tax"], 1e-5
             )
 
     def test_pairwise_normalized_directional_regret_is_asymmetric(self):
-        x = torch.tensor([[1.0], [0.0]], dtype=torch.float64)
-        z = torch.tensor([[0.0], [1.0]], dtype=torch.float64)
-        target = torch.tensor([[2.0], [1.0]], dtype=torch.float64)
+        x = torch.tensor([[1.0], [0.0], [0.0]], dtype=torch.float64)
+        z = torch.tensor([[0.0], [1.0], [0.0]], dtype=torch.float64)
+        w = torch.tensor([[0.0], [0.0], [1.0]], dtype=torch.float64)
+        target = 2.0 * x + z
         config = MultiBudgetConfig(
             budgets=(1, 2),
             budget_ratios=(0.25, 0.5),
         )
+        designs = {1: x, 2: torch.cat((z, w), dim=1)}
+        values, losses, scales, _, normalized_value = self._direct_pair_inputs(
+            designs, target, config
+        )
         rows, _ = _pairwise_normalized_value_tax_records(
             self.problem,
-            {1: x, 2: torch.cat((z, torch.zeros_like(z)), dim=1)},
+            designs,
             target,
             config,
-            {1: 0.0, 2: 0.0},
-            {1: 0.5, 2: 0.5},
-            None,
+            values,
+            losses,
+            normalized_value,
+            scales,
         )
         row = rows[0]
         self.assertAlmostEqual(
-            row["from_directional_normalized_regret"], 0.04, places=9
+            row["from_directional_normalized_regret"], 0.04, places=5
         )
         self.assertAlmostEqual(
-            row["to_directional_normalized_regret"], 0.16, places=9
+            row["to_directional_normalized_regret"], 0.16, places=5
         )
         self.assertNotAlmostEqual(
             row["from_directional_normalized_regret"],
             row["to_directional_normalized_regret"],
-            places=9,
+            places=5,
         )
 
     def test_normalized_and_raw_sum_choose_different_shared_value(self):
-        x = torch.tensor([[1.0], [0.0]], dtype=torch.float64)
-        z = torch.tensor([[0.0], [1.0]], dtype=torch.float64)
-        high = torch.cat((z, torch.zeros_like(z)), dim=1)
-        target = torch.tensor([[2.0], [1.0]], dtype=torch.float64)
+        x = torch.tensor([[1.0], [0.0], [0.0]], dtype=torch.float64)
+        z = torch.tensor([[0.0], [1.0], [0.0]], dtype=torch.float64)
+        w = torch.tensor([[0.0], [0.0], [1.0]], dtype=torch.float64)
+        high = torch.cat((z, w), dim=1)
+        target = 2.0 * x + z
         config = MultiBudgetConfig(
             budgets=(1, 2),
             budget_ratios=(0.25, 0.5),
         )
+        designs = {1: x, 2: high}
+        values, losses, scales, raw_value, normalized_value = (
+            self._direct_pair_inputs(designs, target, config)
+        )
         normalized, _ = _pairwise_normalized_value_tax_records(
             self.problem,
-            {1: x, 2: high},
+            designs,
             target,
             config,
-            {1: 0.0, 2: 0.0},
-            {1: 0.5, 2: 0.5},
-            None,
+            values,
+            losses,
+            normalized_value,
+            scales,
         )
         raw, _ = _pairwise_value_tax_records(
             self.problem,
-            {1: x, 2: high},
+            designs,
             target,
             config,
-            {1: 0.0, 2: 0.0},
+            values,
+            losses,
+            raw_value,
         )
         self.assertAlmostEqual(
-            normalized[0]["l_shared_from_sse"], 1.04, places=9
+            normalized[0]["l_shared_from_sse"], 1.04, places=5
         )
-        self.assertAlmostEqual(raw[0]["l_shared_from_sse"], 1.25, places=9)
+        self.assertAlmostEqual(raw[0]["l_shared_from_sse"], 1.25, places=5)
 
     def test_pairwise_normalized_is_invariant_to_per_budget_loss_scale(self):
         generator = torch.Generator().manual_seed(311)
         low = torch.randn(19, 2, generator=generator, dtype=torch.float64)
         high = torch.randn(19, 4, generator=generator, dtype=torch.float64)
         target = torch.randn(19, 3, generator=generator, dtype=torch.float64)
-        designs = {2: low, 4: high}
-        config = MultiBudgetConfig(
-            budgets=(2, 4),
-            budget_ratios=(0.25, 0.5),
-        )
-        factors = _fp64_reduce_pairwise_designs(
-            designs,
-            target,
-            config.budgets,
-            config.epsilon,
-            1e-12,
-        )
-        baseline, _ = _pairwise_normalized_value_tax_records(
-            self.problem,
-            designs,
-            target,
-            config,
-            {2: 0.0, 4: 0.0},
-            {2: 0.5, 4: 0.5},
-            None,
-            factors=factors,
-        )
-        multiplier = math.sqrt(7.0)
-        factor = factors[4]
-        scaled_design = multiplier * factor.triangular_design
-        scaled_target = multiplier * factor.projected_target
-        scaled_oracle = projection_oracle(
-            scaled_design,
-            scaled_target,
-            config.epsilon,
-            1e-12,
-        )
-        scaled_factors = dict(factors)
-        scaled_factors[4] = replace(
-            factor,
-            triangular_design=scaled_design,
-            projected_target=scaled_target,
-            orthogonal_loss=7.0 * factor.orthogonal_loss,
-            independent_oracle=scaled_oracle,
-            independent_loss=(
-                float(scaled_oracle.loss_sse)
-                + 7.0 * factor.orthogonal_loss
+        low_scale = 3.0
+        high_scale = 7.0
+        inverse_total = 1.0 / low_scale + 1.0 / high_scale
+        low_weight = (1.0 / low_scale) / inverse_total
+        high_weight = (1.0 / high_scale) / inverse_total
+        base_design = torch.cat(
+            (
+                math.sqrt(low_weight) * pad_design(low.float(), 4),
+                math.sqrt(high_weight) * high.float(),
             ),
+            dim=0,
         )
-        scaled, _ = _pairwise_normalized_value_tax_records(
-            self.problem,
-            designs,
-            target,
-            config,
-            {2: 0.0, 4: 0.0},
-            {2: 0.5, 4: 0.5},
-            None,
-            factors=scaled_factors,
+        base_target = torch.cat(
+            (
+                math.sqrt(low_weight) * target.float(),
+                math.sqrt(high_weight) * target.float(),
+            ),
+            dim=0,
         )
-        for metric in (
-            "from_directional_normalized_regret",
-            "to_directional_normalized_regret",
-            "pair_normalized_tax",
-            "all_budget_normalized_tax",
-        ):
-            self.assertAlmostEqual(
-                baseline[0][metric], scaled[0][metric], places=9
-            )
+        multiplier = math.sqrt(11.0)
+        scaled_inverse_total = 1.0 / low_scale + 1.0 / (11.0 * high_scale)
+        scaled_low_weight = (1.0 / low_scale) / scaled_inverse_total
+        scaled_high_weight = (
+            1.0 / (11.0 * high_scale)
+        ) / scaled_inverse_total
+        scaled_design = torch.cat(
+            (
+                math.sqrt(scaled_low_weight) * pad_design(low.float(), 4),
+                math.sqrt(scaled_high_weight) * multiplier * high.float(),
+            ),
+            dim=0,
+        )
+        scaled_target = torch.cat(
+            (
+                math.sqrt(scaled_low_weight) * target.float(),
+                math.sqrt(scaled_high_weight) * multiplier * target.float(),
+            ),
+            dim=0,
+        )
+        base_value = torch.linalg.lstsq(base_design, base_target).solution
+        scaled_value = torch.linalg.lstsq(
+            scaled_design, scaled_target
+        ).solution
+        self.assertTrue(torch.allclose(base_value, scaled_value, atol=1e-5))
 
-    def test_pairwise_normalized_rank_deficient_design_is_finite(self):
+    def test_pairwise_normalized_near_collinear_design_is_finite(self):
         x = torch.tensor([[1.0], [0.0], [1.0]], dtype=torch.float64)
         z = torch.tensor([[0.0], [1.0], [0.0]], dtype=torch.float64)
-        low = torch.cat((x, x), dim=1)
-        high = torch.cat((x, x, z), dim=1)
+        low = torch.cat((x, x + 1e-4 * z), dim=1)
+        high = torch.cat((x, x + 1e-4 * z, z), dim=1)
         target = torch.tensor([[1.0], [2.0], [1.0]], dtype=torch.float64)
         config = MultiBudgetConfig(
             budgets=(2, 3),
             budget_ratios=(0.25, 0.5),
         )
+        designs = {2: low, 3: high}
+        values, losses, scales, _, normalized_value = self._direct_pair_inputs(
+            designs, target, config
+        )
         rows, _ = _pairwise_normalized_value_tax_records(
             self.problem,
-            {2: low, 3: high},
+            designs,
             target,
             config,
-            {2: 0.0, 3: 0.0},
-            {2: 0.5, 3: 0.5},
-            None,
+            values,
+            losses,
+            normalized_value,
+            scales,
         )
         row = rows[0]
-        self.assertLess(row["from_numerical_rank"], 2)
-        self.assertLess(row["to_numerical_rank"], 3)
         self.assertTrue(row["all_metrics_finite"])
+        self.assertNotIn("from_numerical_rank", row)
 
     def test_pairwise_normalized_summary_and_decision_are_independent(self):
         result = run_multi_budget_experiment(
@@ -919,7 +945,7 @@ class MultiBudgetKVTest(unittest.TestCase):
         )
         self.assertEqual(
             decision["observed"]["normalization_sources"],
-            ["matched_fp64_independent_oracle"],
+            ["production_fp32_m3k_direct_lstsq"],
         )
 
     def test_m3k_oracles_feed_normalized_sum_and_minimax_variants(self):
@@ -1310,7 +1336,7 @@ class MultiBudgetRunnerTest(unittest.TestCase):
         self.assertEqual(args.model_name, DEFAULT_MODEL_NAME)
         self.assertFalse(args.pairwise_value_tax_audit)
         self.assertFalse(args.pairwise_normalized_value_tax_audit)
-        self.assertEqual(args.pairwise_value_tax_rank_rtol, 1e-12)
+        self.assertFalse(hasattr(args, "pairwise_value_tax_rank_rtol"))
         _validate_args(args)
 
         explicit = build_parser().parse_args(
@@ -1422,16 +1448,15 @@ class MultiBudgetRunnerTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "requires equal budget weights"):
             _validate_args(unequal)
-        bad_rank = build_parser().parse_args(
-            [
-                "--pairwise-value-tax-rank-rtol",
-                "0",
-                "--output-dir",
-                "logs/test",
-            ]
-        )
-        with self.assertRaisesRegex(ValueError, "must be finite and positive"):
-            _validate_args(bad_rank)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            build_parser().parse_args(
+                [
+                    "--pairwise-value-tax-rank-rtol",
+                    "0",
+                    "--output-dir",
+                    "logs/test",
+                ]
+            )
 
     def test_cli_pairwise_normalized_value_tax_audit_validates_contract(self):
         args = build_parser().parse_args(

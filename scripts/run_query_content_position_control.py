@@ -9,6 +9,7 @@ import json
 import math
 import subprocess
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -306,6 +307,8 @@ def execute(args, config, tables, manifest, output_dir):
                 if not ids or full_cache.get_seq_length() + len(ids) > model.config.max_position_embeddings:
                     raise ValueError("empty or overlength QuestionQ prompt; no truncation")
                 print(f"[test] article={article_index} question={question_index + 1}/{len(article['questions'])}", flush=True)
+                question_started = time.perf_counter()
+                failures_before_question = len(tables["failures"])
                 try:
                     captures, question_cache = capture_queries(
                         model, torch.tensor([ids], device=args.device), args.layers, list(range(len(ids))),
@@ -333,10 +336,15 @@ def execute(args, config, tables, manifest, output_dir):
                 except Exception as exc:
                     tables["failures"].append({**meta, "question_id": qid, "stage": "question_capture",
                                               "error": f"{type(exc).__name__}: {exc}"})
+                print(f"[test-done] article={article_index} question={question_index + 1}/{len(article['questions'])} "
+                      f"elapsed={time.perf_counter() - question_started:.1f}s "
+                      f"new_failures={len(tables['failures']) - failures_before_question}", flush=True)
+            print(f"[verify-cache] article={article_index}: checking original context cache", flush=True)
             unchanged = cache_digest(full_cache, args.layers) == stats["context_cache_hash"]
             tables["numerical_checks"].append({**meta, "check": "full_context_cache_unchanged", "passed": unchanged})
             if not unchanged:
                 raise RuntimeError("QuestionQ capture changed the original context cache")
+            print(f"[aggregate] article={article_index}: combining all QuestionQ evaluations", flush=True)
             tables["eval_records"].extend(aggregate_question_records(
                 question_rows, expected_questions=len(article["questions"]), epsilon=config.epsilon))
         except Exception as exc:
@@ -345,11 +353,16 @@ def execute(args, config, tables, manifest, output_dir):
         finally:
             unit_states.clear()
             del full_cache
+        print(f"[summarize] article={article_index}: computing paired effects", flush=True)
         paired, summaries = build_effect_summaries(tables["eval_records"])
         tables["paired_effects"], tables["article_layer_summary"] = paired, summaries
         manifest.update(actual_fit_records=len(tables["fit_records"]), actual_eval_records=len(tables["eval_records"]),
                         complete_paired_units=len(paired), failure_count=len(tables["failures"]))
+        print(f"[write] article={article_index}: saving CSV records and manifest", flush=True)
         write_outputs(output_dir, tables, manifest)
+        print(f"[article-done] article={article_index} cumulative_fits={len(tables['fit_records'])} "
+              f"cumulative_evals={len(tables['eval_records'])} paired_units={len(paired)} "
+              f"failures={len(tables['failures'])}", flush=True)
     complete = (not tables["failures"] and len(tables["fit_records"]) == 4 * expected_units
                 and len(tables["eval_records"]) == 4 * expected_units
                 and len(tables["paired_effects"]) == expected_units)
@@ -390,7 +403,14 @@ def main(argv=None):
         manifest.update(status="failed", execution_complete=False, failure_count=len(tables["failures"]))
         print(f"[failed] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         code = 1
+    print("[finalize] saving final run status", flush=True)
     write_outputs(output_dir, tables, manifest)
+    print(f"[{manifest['status']}] fits={len(tables['fit_records'])}/{manifest.get('expected_fit_records', '?')} "
+          f"evals={len(tables['eval_records'])}/{manifest.get('expected_eval_records', '?')} "
+          f"paired_units={len(tables['paired_effects'])}/{manifest.get('expected_units', '?')} "
+          f"failures={len(tables['failures'])} exit_code={code}", flush=True)
+    print(f"[output] results_dir={output_dir}", flush=True)
+    print(f"[output] manifest={output_dir / 'run_manifest.json'}", flush=True)
     return code
 
 

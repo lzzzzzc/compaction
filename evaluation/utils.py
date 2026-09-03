@@ -423,6 +423,7 @@ def format_question(
     model_name: Optional[str] = None,
     enable_thinking: bool = True,
     answer_prefix: Optional[str] = None,
+    add_generation_prompt: bool = True,
 ) -> str:
     """
     Format question as prompt using chat template.
@@ -444,6 +445,8 @@ def format_question(
     answer_prefix : str, optional
         If provided, appended after the generation prompt to guide the model's response.
         Used by RULER tasks (e.g., "The special magic number for X is").
+    add_generation_prompt : bool
+        Whether to append the assistant prefix. Disable for question-only Q capture.
 
     Returns
     -------
@@ -493,7 +496,7 @@ def format_question(
     result = tokenizer.apply_chat_template(
         question_messages,
         tokenize=False,
-        add_generation_prompt=True,
+        add_generation_prompt=add_generation_prompt,
         enable_thinking=enable_thinking
     )
     # Strip the first <bos> token for Gemma models

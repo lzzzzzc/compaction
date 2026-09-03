@@ -16,7 +16,12 @@
     "ignore": [
         "\\.vscode",
         "\\.git",
-        "\\.DS_Store"
+        "\\.DS_Store",
+        "\\logs",
+        "\\__pycache__",
+        "\\.out$",
+        "\\.agents",
+        "\\.idea_spark_runs"
     ],
     "generatedFiles": {
         "extensionsToInclude": [

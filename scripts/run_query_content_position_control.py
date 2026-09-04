@@ -20,6 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
 EXPECTED_QUALITY_IDS = {0: "52845", 1: "30029", 2: "62139"}
 CSV_FILES = ("fit_records", "eval_records", "paired_effects", "article_layer_summary",
              "query_stats", "numerical_checks", "failures")
+SVD_CSV_FILES = ("spectrum", "question_records")
 
 
 def comma_ints(value):
@@ -45,6 +46,7 @@ def build_parser():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--chunk-size", type=int, default=1024)
     parser.add_argument("--system-prompt", default=None)
+    parser.add_argument("--value-solver", choices=("lstsq", "svd_fp64"), default="lstsq")
     parser.add_argument("--output-dir", default="outputs/query_content_position_control")
     return parser
 
@@ -65,7 +67,7 @@ def scalar_payload(value):
 
 
 def write_outputs(output_dir, tables, manifest):
-    for name in CSV_FILES:
+    for name in tables:
         rows = scalar_payload(tables[name])
         fields = list(dict.fromkeys(k for row in rows for k in row)) or ["status"]
         for row in rows:
@@ -99,6 +101,7 @@ def implementation_hash():
                  "compaction/analysis/query_content_position_control.py",
                  "compaction/analysis/query_content_position_capture.py",
                  "compaction/analysis/query_source_control.py",
+                 "compaction/analysis/value_lsq_solvers.py",
                  "compaction/algorithms/omp.py", "compaction/algorithms/base.py",
                  "models/qwen3/modeling_qwen3.py", "models/cache.py",
                  "models/generate.py", "evaluation/utils.py"):
@@ -189,8 +192,9 @@ def execute(args, config, tables, manifest, output_dir):
     from compaction.analysis.query_content_position_capture import capture_queries
     from compaction.analysis.query_content_position_control import (
         GROUPS, aggregate_question_records, build_effect_summaries, construct_groups,
-        evaluate_question, fit_fixed_support, kv_head_rows, metadata_hash,
+        evaluate_question, evaluate_question_svd, fit_fixed_support, fit_fixed_support_svd, kv_head_rows, metadata_hash,
         select_shared_support, tensor_hash)
+    from compaction.analysis.value_lsq_solvers import SVD_METHODS
     from evaluation.datasets import load_dataset
     from evaluation.utils import format_question, load_model_and_tokenizer
 
@@ -219,12 +223,19 @@ def execute(args, config, tables, manifest, output_dir):
     if max(heads) >= nkv:
         raise ValueError("requested KV head outside model")
     expected_units = len(args.article_indices) * len(args.layers) * len(heads)
-    manifest.update(expected_units=expected_units, expected_fit_records=4 * expected_units,
-                    expected_eval_records=4 * expected_units, selected_heads=heads,
+    svd_mode = args.value_solver == "svd_fp64"
+    methods = SVD_METHODS if svd_mode else ("lstsq",)
+    manifest.update(expected_units=expected_units, methods=list(methods),
+                    expected_fit_records=4 * expected_units * len(methods),
+                    expected_eval_records=4 * expected_units * len(methods),
+                    expected_paired_records=expected_units * len(methods),
+                    expected_beta_fits=4 * expected_units,
+                    expected_svd_decompositions=4 * expected_units if svd_mode else 0, selected_heads=heads,
                     torch_version=torch.__version__, transformers_version=transformers.__version__,
                     device_name=torch.cuda.get_device_name(args.device) if args.device.startswith("cuda") else "cpu",
                     model_config=model.config.to_dict(),
                     lstsq_driver="gels" if args.device.startswith("cuda") else "gelsy")
+    update_counts(tables, manifest)
     for article_index in args.article_indices:
         article = dataset[article_index]
         article_id = str(article["article_id"])
@@ -245,6 +256,8 @@ def execute(args, config, tables, manifest, output_dir):
             print(f"[article {article_index}] {article_id}: capturing paired body Q", flush=True)
             full_cache, pc, rc, fit_rows, selection_rows, stats = prepare_article(
                 model, tokenizer, article, args, config)
+            if svd_mode:
+                stats.update(fit_dtype="mixed", beta_fit_dtype="float32", value_fit_dtype="float64")
             for layer in args.layers:
                 p, r = pc[layer], rc[layer]
                 groups = construct_groups(p.pre_rope, r.pre_rope, p.cos, p.sin, r.cos, r.sin)
@@ -272,20 +285,40 @@ def execute(args, config, tables, manifest, output_dir):
                         selection = [kv_head_rows(groups[g], head, nkv, selection_rows).to(args.device).float()
                                      for g in ("PP", "RF")]
                         indices = select_shared_support(k, *selection, config)
+                        selection_hashes = ({"selection_pp_hash": tensor_hash(selection[0]),
+                                             "selection_rf_hash": tensor_hash(selection[1])} if svd_mode else {})
                         del selection
                         for group in GROUPS:
                             try:
                                 q = kv_head_rows(groups[group], head, nkv, fit_rows).to(args.device).float()
-                                state = fit_fixed_support(full_k=k, full_v=v, q_fit=q, indices=indices,
-                                                          config=config, metadata={**unit_meta, "group": group})
-                                states[group] = state
-                                tables["fit_records"].append(state.fit_record)
-                                tables["numerical_checks"].append({**unit_meta, "group": group,
-                                    "check": "routing_rank", "passed": not state.fit_record["routing_rank_deficient"],
-                                    "routing_rank": state.fit_record["routing_rank"], "routing_width": config.budget,
-                                    "diagnostic_only": True})
+                                if svd_mode:
+                                    print(f"[solve] article={article_index} layer={layer} head={head} group={group} "
+                                          f"methods={','.join(methods)}", flush=True)
+                                    variants, spectrum, failures = fit_fixed_support_svd(
+                                        full_k=k, full_v=v, q_fit=q, indices=indices, config=config,
+                                        metadata={**unit_meta, "group": group, **selection_hashes})
+                                    tables["spectrum"].extend(spectrum)
+                                    tables["failures"].extend(failures)
+                                    states.update({(method, group): state for method, state in variants.items()})
+                                else:
+                                    state = fit_fixed_support(full_k=k, full_v=v, q_fit=q, indices=indices,
+                                                              config=config, metadata={**unit_meta, "group": group})
+                                    states[group] = state
+                                    variants = {"lstsq": state}
+                                for method, state in variants.items():
+                                    tables["fit_records"].append(state.fit_record)
+                                    tables["numerical_checks"].append({**unit_meta, "group": group,
+                                        **({"method": method} if svd_mode else {}),
+                                        "check": "routing_rank", "passed": not state.fit_record["routing_rank_deficient"],
+                                        "routing_rank": state.fit_record["routing_rank"], "routing_width": config.budget,
+                                        "diagnostic_only": True})
+                                    if svd_mode:
+                                        print(f"[fit-done] article={article_index} layer={layer} head={head} group={group} "
+                                              f"method={method} rank={state.fit_record['routing_rank']} "
+                                              f"fit_loss={state.fit_record['fit_relative_frobenius_squared']:.6g}", flush=True)
                             except Exception as exc:
                                 tables["failures"].append({**unit_meta, "group": group, "stage": "fit",
+                                                          **({"method": "all_svd_methods"} if svd_mode else {}),
                                                           "error": f"{type(exc).__name__}: {exc}"})
                         if len({s.fit_record["keys_hash"] for s in states.values()}) > 1:
                             raise RuntimeError("four-arm compact Keys differ")
@@ -296,6 +329,7 @@ def execute(args, config, tables, manifest, output_dir):
                     if states:
                         unit_states[(layer, head)] = states
                 del groups
+                update_counts(tables, manifest)
                 write_outputs(output_dir, tables, manifest)
             del pc, rc
             # All fitting for this article finishes before the first QuestionQ capture.
@@ -325,10 +359,17 @@ def execute(args, config, tables, manifest, output_dir):
                         try:
                             q = kv_head_rows(captures[layer].native_post_rope, head, nkv,
                                              torch.arange(len(ids))).to(args.device).float()
-                            question_rows.extend(evaluate_question(
-                                states=states, full_k=full_cache.layers[layer].keys[0, head].float(),
+                            evaluation = evaluate_question_svd if svd_mode else evaluate_question
+                            result = evaluation(states=states, full_k=full_cache.layers[layer].keys[0, head].float(),
                                 full_v=full_cache.layers[layer].values[0, head].float(), q_test=q,
-                                metadata=unit_meta, epsilon=config.epsilon))
+                                metadata={**unit_meta, **({"prompt_token_ids_hash": metadata_hash(ids)} if svd_mode else {})},
+                                epsilon=config.epsilon)
+                            if svd_mode:
+                                rows, failures = result
+                                question_rows.extend(rows)
+                                tables["failures"].extend(failures)
+                            else:
+                                question_rows.extend(result)
                         except Exception as exc:
                             tables["failures"].append({**unit_meta, "stage": "evaluate",
                                                       "error": f"{type(exc).__name__}: {exc}"})
@@ -351,29 +392,56 @@ def execute(args, config, tables, manifest, output_dir):
             tables["failures"].append({**meta, "stage": "article", "error": f"{type(exc).__name__}: {exc}"})
             print(f"[failure] {article_id}: {exc}", flush=True)
         finally:
+            if svd_mode:
+                tables["question_records"].extend(question_rows)
             unit_states.clear()
             del full_cache
         print(f"[summarize] article={article_index}: computing paired effects", flush=True)
         paired, summaries = build_effect_summaries(tables["eval_records"])
         tables["paired_effects"], tables["article_layer_summary"] = paired, summaries
-        manifest.update(actual_fit_records=len(tables["fit_records"]), actual_eval_records=len(tables["eval_records"]),
-                        complete_paired_units=len(paired), failure_count=len(tables["failures"]))
+        update_counts(tables, manifest)
         print(f"[write] article={article_index}: saving CSV records and manifest", flush=True)
         write_outputs(output_dir, tables, manifest)
         print(f"[article-done] article={article_index} cumulative_fits={len(tables['fit_records'])} "
               f"cumulative_evals={len(tables['eval_records'])} paired_units={len(paired)} "
               f"failures={len(tables['failures'])}", flush=True)
-    complete = (not tables["failures"] and len(tables["fit_records"]) == 4 * expected_units
-                and len(tables["eval_records"]) == 4 * expected_units
-                and len(tables["paired_effects"]) == expected_units)
+    update_counts(tables, manifest)
+    complete = (not tables["failures"] and len(tables["fit_records"]) == manifest["expected_fit_records"]
+                and len(tables["eval_records"]) == manifest["expected_eval_records"]
+                and len(tables["paired_effects"]) == manifest["expected_paired_records"])
     manifest.update(status="complete" if complete else "incomplete", execution_complete=complete,
-                    missing_paired_units=expected_units - len(tables["paired_effects"]),
-                    paired_unit_coverage=len(tables["paired_effects"]) / expected_units,
                     rank_deficient_fit_count=sum(bool(row["routing_rank_deficient"]) for row in tables["fit_records"]),
                     scientific_verdict="descriptive_effects_only_no_automatic_classification",
                     interpretation="Layer-local explicit RoPE versus pre-RoPE representation; upstream position effects remain in content.",
                     if_repeat_advantage_not_stable="当前固定-support、正文配对设置未复现待解释现象；不据此排除 content 或 position。")
     return 0 if complete else 1
+
+
+def update_counts(tables, manifest):
+    """Track physical units separately from method-specific four-arm pairs."""
+    methods = manifest.get("methods", ["lstsq"])
+    expected = manifest.get("expected_units")
+    counts, unit_methods = {}, {}
+    for method in methods:
+        fits = [r for r in tables["fit_records"] if r.get("method", "lstsq") == method]
+        evaluations = [r for r in tables["eval_records"] if r.get("method", "lstsq") == method]
+        pairs = [r for r in tables["paired_effects"] if r.get("method", "lstsq") == method]
+        counts[method] = {"expected_fit_records": 4 * expected if expected is not None else None,
+                          "expected_eval_records": 4 * expected if expected is not None else None,
+                          "expected_paired_units": expected, "actual_fit_records": len(fits),
+                          "actual_eval_records": len(evaluations), "complete_paired_units": len(pairs),
+                          "missing_paired_units": expected - len(pairs) if expected is not None else None,
+                          "paired_unit_coverage": len(pairs) / expected if expected else None,
+                          "rank_deficient_fit_count": sum(bool(r["routing_rank_deficient"]) for r in fits)}
+        for row in pairs:
+            key = tuple(row[k] for k in ("article_index", "article_id", "layer_id", "kv_head_id", "seed", "budget", "query_count"))
+            unit_methods.setdefault(key, set()).add(method)
+    all_methods_complete = sum(set(methods) == seen for seen in unit_methods.values())
+    manifest.update(actual_fit_records=len(tables["fit_records"]), actual_eval_records=len(tables["eval_records"]),
+                    complete_paired_records=len(tables["paired_effects"]), complete_paired_units=all_methods_complete,
+                    method_counts=counts, failure_count=len(tables["failures"]),
+                    missing_paired_units=expected - all_methods_complete if expected is not None else None,
+                    paired_unit_coverage=all_methods_complete / expected if expected else None)
 
 
 def main(argv=None):
@@ -386,15 +454,24 @@ def main(argv=None):
     if output_dir.exists() and any(output_dir.iterdir()):
         raise ValueError("output directory must be empty; use a new directory for each run")
     output_dir.mkdir(parents=True, exist_ok=True)
-    tables = {name: [] for name in CSV_FILES}
+    svd_mode = args.value_solver == "svd_fp64"
+    tables = {name: [] for name in CSV_FILES + (SVD_CSV_FILES if svd_mode else ())}
     manifest = {"experiment": "query_content_position_control", "version": 1, "status": "running",
                 "branch": git_value("branch", "--show-current"), "commit": git_value("rev-parse", "HEAD"),
                 "tracked_changes": bool(git_value("diff", "--name-only")),
+                "working_tree_changes": bool(git_value("status", "--porcelain")),
                 "implementation_hash": implementation_hash(), "config": vars(args), "fitting": asdict(config),
                 "capture_dtype": "bfloat16", "fit_dtype": "float32", "tensor_artifacts": False,
                 "key_scope": "full_formatted_context", "causal_mask_in_fitting": False,
                 "beta_solver": "torch.linalg.lstsq_then_clamp_min_1e-12", "value_solver": "torch.linalg.lstsq",
                 "ridge": 0, "solver_fallback": False, "question_sampling": "all_questions_all_prompt_tokens"}
+    if svd_mode:
+        from compaction.analysis.value_lsq_solvers import SVD_METHODS, SVD32
+        manifest.update(version=2, methods=list(SVD_METHODS), primary_method=SVD32,
+                        fit_dtype="mixed", beta_fit_dtype="float32", value_fit_dtype="float64",
+                        routing_dtype="float32", teacher_dtype="float32", evaluation_dtype="float64",
+                        evaluation_device="cpu", value_solver="svd_fp64", svd_device="cpu",
+                        svd_thresholds="tau=sigma_max*max(n,m)*eps(float32 or float64); retain sigma>tau")
     try:
         write_outputs(output_dir, tables, manifest)
         code = execute(args, config, tables, manifest, output_dir)
@@ -404,11 +481,17 @@ def main(argv=None):
         print(f"[failed] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         code = 1
     print("[finalize] saving final run status", flush=True)
+    update_counts(tables, manifest)
     write_outputs(output_dir, tables, manifest)
     print(f"[{manifest['status']}] fits={len(tables['fit_records'])}/{manifest.get('expected_fit_records', '?')} "
           f"evals={len(tables['eval_records'])}/{manifest.get('expected_eval_records', '?')} "
-          f"paired_units={len(tables['paired_effects'])}/{manifest.get('expected_units', '?')} "
+          f"paired_units={manifest['complete_paired_units']}/{manifest.get('expected_units', '?')} "
           f"failures={len(tables['failures'])} exit_code={code}", flush=True)
+    if svd_mode:
+        for method, counts in manifest["method_counts"].items():
+            print(f"[method] {method} fits={counts['actual_fit_records']}/{counts['expected_fit_records']} "
+                  f"evals={counts['actual_eval_records']}/{counts['expected_eval_records']} "
+                  f"paired_units={counts['complete_paired_units']}/{counts['expected_paired_units']}", flush=True)
     print(f"[output] results_dir={output_dir}", flush=True)
     print(f"[output] manifest={output_dir / 'run_manifest.json'}", flush=True)
     return code

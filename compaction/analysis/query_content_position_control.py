@@ -1,7 +1,7 @@
 """Fixed-support, layer-local content x position control; no model loading or Q-test fitting.
 
-All fitting inputs are FP32. The experimental OMP adapter deliberately disables
-the production solver's ridge fallback. Tensor state is transient, never output.
+All routing/teacher inputs are FP32; optional SVD Value fitting/evaluation uses
+FP64. The OMP adapter disables ridge fallback. Tensor state is transient.
 """
 from __future__ import annotations
 
@@ -16,6 +16,9 @@ from typing import Mapping, NamedTuple, Sequence
 import torch
 
 from compaction.algorithms.omp import OMPCompaction
+from compaction.analysis.value_lsq_solvers import (
+    SVD_METHODS, finite, residual_components64, solve_values,
+)
 from compaction.analysis.query_source_control import (
     FittedCache,
     compact_design,
@@ -41,12 +44,6 @@ def tensor_hash(value: torch.Tensor) -> str:
     digest = hashlib.sha256(str((tuple(value.shape), value.dtype)).encode())
     digest.update(value.view(torch.uint8).numpy().tobytes())
     return digest.hexdigest()
-
-
-def finite(value: torch.Tensor, name: str) -> torch.Tensor:
-    if not bool(torch.isfinite(value).all()):
-        raise ValueError(f"{name} contains NaN or Inf")
-    return value
 
 
 class TokenPair(NamedTuple):
@@ -216,6 +213,107 @@ def fit_fixed_support(*, full_k, full_v, q_fit, indices, config: ControlConfig,
     return FittedCache(list(indices), keys, beta, values, record, frozen_hash)
 
 
+@torch.no_grad()
+def fit_fixed_support_svd(*, full_k, full_v, q_fit, indices, config: ControlConfig,
+                          metadata: Mapping):
+    """One beta fit and SVD per arm; return method states, spectrum, failures."""
+    if q_fit.ndim != 2 or len(q_fit) != config.fit_queries or len(indices) != config.budget:
+        raise ValueError("fixed-support fitting row/width mismatch")
+    full_k, full_v, q_fit = [finite(x.float(), name) for x, name in
+                            ((full_k, "K"), (full_v, "V"), (q_fit, "Q_fit"))]
+    keys, beta = StrictControlOMP().fit_beta_for_indices(full_k, q_fit, indices)
+    target = teacher_output(q_fit, full_k, full_v)
+    design = compact_design(q_fit, keys, beta)
+    solution_errors = {}
+    solutions, diagnostics, spectrum = solve_values(
+        design, target, "svd_fp64", solution_errors=solution_errors)
+    common = {**metadata, **diagnostics, "status": "success", "num_fit_queries": len(q_fit),
+              "support_hash": metadata_hash(indices), "keys_hash": tensor_hash(keys),
+              "full_k_hash": tensor_hash(full_k), "full_v_hash": tensor_hash(full_v),
+              "q_fit_hash": tensor_hash(q_fit), "beta_hash": tensor_hash(beta),
+              "fit_routing_hash": tensor_hash(design), "fit_teacher_hash": tensor_hash(target),
+              "value_refit_after_beta": True, "qtest_used_for_fitting": False,
+              "solver_fallback_used": False, "value_solver": "svd_fp64",
+              "value_dtype": "float64", "evaluation_dtype": "float64", "evaluation_device": "cpu",
+              "routing_dtype": "float32", "teacher_dtype": "float32"}
+    states, failures = {}, []
+    for method in SVD_METHODS:
+        if method in solution_errors:
+            failures.append({**metadata, "method": method, "stage": "fit",
+                             "error": solution_errors[method]})
+            continue
+        try:
+            values = solutions[method]
+            sse, energy = residual_components64(design, values, target)
+            norm2 = float(finite(values.square().sum(), "Value norm squared"))
+            label = method.rsplit("_", 1)[1]
+            rank, tolerance = diagnostics[f"rank_{label}"], diagnostics[f"tau_{label}"]
+            frozen_hash = parameter_digest(keys, beta, values)
+            record = {**common, "method": method, "parameter_hash": frozen_hash,
+                      "fit_residual_frobenius_squared": sse, "fit_target_frobenius_squared": energy,
+                      "fit_relative_frobenius_squared": sse / (energy + config.epsilon),
+                      "value_norm_fro": math.sqrt(norm2), "R_amp": norm2 / (energy + config.epsilon),
+                      "routing_rank": rank, "r_tau": rank, "routing_rank_deficient": rank < config.budget,
+                      "routing_rank_tolerance": tolerance, "routing_sigma_min": diagnostics["sigma_min"],
+                      "routing_sigma_max": diagnostics["sigma_max"],
+                      "kappa_eff": diagnostics[f"kappa_eff_{label}"], "svd_threshold": label}
+            states[method] = FittedCache(list(indices), keys, beta, values, record, frozen_hash)
+        except Exception as exc:
+            failures.append({**metadata, "method": method, "stage": "fit",
+                             "error": f"{type(exc).__name__}: {exc}"})
+    spectrum = [{**metadata, "fit_routing_hash": common["fit_routing_hash"], **row} for row in spectrum]
+    return states, spectrum, failures
+
+
+@torch.no_grad()
+def evaluate_question_svd(*, states: Mapping[tuple[str, str], FittedCache], full_k, full_v,
+                          q_test, metadata: Mapping, epsilon=1e-12):
+    """Share one teacher across all arms, and one routing across each arm's methods."""
+    target = teacher_output(q_test, full_k, full_v)
+    common = {**metadata, "num_test_queries": len(q_test), "test_source": "questionq_test",
+              "question_q_hash": tensor_hash(q_test), "question_teacher_hash": tensor_hash(target),
+              "evaluation_dtype": "float64", "qtest_refit": False}
+    by_group = defaultdict(dict)
+    for (method, group), fitted in states.items():
+        if method not in SVD_METHODS or fitted.fit_record["method"] != method or group not in GROUPS:
+            raise ValueError("invalid SVD method/group state")
+        by_group[group][method] = fitted
+    rows, failures = [], []
+    for group, variants in by_group.items():
+        try:
+            for field in ("keys_hash", "beta_hash", "support_hash"):
+                if len({s.fit_record[field] for s in variants.values()}) != 1:
+                    raise ValueError(f"SVD thresholds have different {field}")
+            representative = next(iter(variants.values()))
+            design = compact_design(q_test, representative.keys, representative.beta)
+            routing_hash = tensor_hash(design)
+        except Exception as exc:
+            failures.extend({**metadata, "group": group, "method": method, "stage": "evaluate",
+                             "error": f"{type(exc).__name__}: {exc}"} for method in variants)
+            continue
+        for method, fitted in variants.items():
+            try:
+                before = parameter_digest(fitted.keys, fitted.beta, fitted.values)
+                if before != fitted.parameter_hash:
+                    raise RuntimeError("fitted parameters changed before Q-test")
+                if fitted.values.dtype != torch.float64:
+                    raise ValueError("SVD Value lost FP64 precision before evaluation")
+                sse, energy = residual_components64(design, fitted.values, target)
+                after = parameter_digest(fitted.keys, fitted.beta, fitted.values)
+                if after != before:
+                    raise RuntimeError("Q-test mutated fitted parameters")
+                rows.append({**common, "group": group, "method": method, "status": "success",
+                             "support_hash": fitted.fit_record["support_hash"],
+                             "question_routing_hash": routing_hash,
+                             "test_residual_frobenius_squared": sse, "test_target_frobenius_squared": energy,
+                             "test_relative_frobenius_squared": sse / (energy + epsilon),
+                             "parameter_hash_before_test": before, "parameter_hash_after_test": after})
+            except Exception as exc:
+                failures.append({**metadata, "group": group, "method": method, "stage": "evaluate",
+                                 "error": f"{type(exc).__name__}: {exc}"})
+    return rows, failures
+
+
 def evaluate_question(*, states: Mapping[str, FittedCache], full_k, full_v,
                       q_test, metadata: Mapping, epsilon=1e-12) -> list[dict]:
     """Compute this question's context-only teacher ONCE for all available arms."""
@@ -232,6 +330,12 @@ def evaluate_question(*, states: Mapping[str, FittedCache], full_k, full_v,
 
 def aggregate_question_records(rows: Sequence[Mapping], expected_questions: int,
                                epsilon=1e-12) -> list[dict]:
+    if any("method" in row for row in rows):
+        result = []
+        for method, subset in _split_method_records(rows).items():
+            result.extend({**row, "method": method} for row in aggregate_question_records(
+                subset, expected_questions, epsilon))
+        return result
     by_arm = defaultdict(list)
     for row in rows:
         by_arm[tuple(row[k] for k in UNIT_KEYS) + (row["group"],)].append(row)
@@ -247,8 +351,9 @@ def aggregate_question_records(rows: Sequence[Mapping], expected_questions: int,
                 raise ValueError(f"parameters changed across questions: {invariant}")
         if any(r["parameter_hash_before_test"] != r["parameter_hash_after_test"] for r in arm):
             raise ValueError("evaluation mutated fitted parameters")
-        sse = sum(r["test_residual_frobenius_squared"] for r in arm)
-        energy = sum(r["test_target_frobenius_squared"] for r in arm)
+        sum_values = math.fsum if arm[0].get("evaluation_dtype") == "float64" else sum
+        sse = sum_values(r["test_residual_frobenius_squared"] for r in arm)
+        energy = sum_values(r["test_target_frobenius_squared"] for r in arm)
         result.append({**dict(zip(UNIT_KEYS, key[:-1])), "group": key[-1],
                        "status": "success", "loss": sse / (energy + epsilon),
                        "test_residual_frobenius_squared": sse,
@@ -262,10 +367,32 @@ def aggregate_question_records(rows: Sequence[Mapping], expected_questions: int,
                        "frozen_parameters_unchanged": all(
                            r["parameter_hash_before_test"] == r["parameter_hash_after_test"]
                            for r in arm)})
+        if arm[0].get("evaluation_dtype") == "float64":
+            result[-1]["evaluation_dtype"] = "float64"
+            for name in ("question_q_hash", "question_routing_hash", "question_teacher_hash", "prompt_token_ids_hash"):
+                result[-1][name] = metadata_hash(sorted((r["question_id"], r[name]) for r in arm))
     return result
 
 
+def _split_method_records(rows):
+    """Separate method strata before using the unchanged four-arm aggregators."""
+    groups = defaultdict(list)
+    for row in rows:
+        method = row.get("method")
+        if method not in SVD_METHODS:
+            raise ValueError("unknown SVD method or mixed legacy/method records")
+        groups[method].append({k: v for k, v in row.items() if k != "method"})
+    return groups
+
+
 def build_effect_summaries(eval_records: Sequence[Mapping]):
+    if any("method" in row for row in eval_records):
+        paired, summaries = [], []
+        for method, subset in _split_method_records(eval_records).items():
+            p, s = build_effect_summaries(subset)
+            paired.extend({**row, "method": method} for row in p)
+            summaries.extend({**row, "method": method} for row in s)
+        return paired, summaries
     units = defaultdict(dict)
     for row in eval_records:
         key = tuple(row[k] for k in UNIT_KEYS)
@@ -281,6 +408,10 @@ def build_effect_summaries(eval_records: Sequence[Mapping]):
                           "num_questions", "test_target_frobenius_squared"):
             if len({r[invariant] for r in arms.values()}) != 1:
                 raise ValueError(f"four-arm pairing mismatch: {invariant}")
+        if any(r.get("evaluation_dtype") == "float64" for r in arms.values()):
+            for invariant in ("evaluation_dtype", "question_q_hash", "question_teacher_hash", "prompt_token_ids_hash"):
+                if len({r[invariant] for r in arms.values()}) != 1:
+                    raise ValueError(f"four-arm QuestionQ mismatch: {invariant}")
         if not all(r.get("frozen_parameters_unchanged", True) for r in arms.values()):
             raise ValueError("paired evaluation did not preserve frozen parameters")
         pp, pf, rp, rf = [float(arms[g]["loss"]) for g in GROUPS]

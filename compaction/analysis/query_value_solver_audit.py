@@ -17,10 +17,10 @@ from compaction.analysis.query_content_position_control import (
 from compaction.analysis.query_source_control import (
     compact_design, frobenius_components, parameter_digest, teacher_output,
 )
+from compaction.analysis.value_lsq_solvers import (
+    GELS, SVD64, SVD32, methods_for, residual_components64, spectral_diagnostics, solve_values,
+)
 
-GELS = "gels_fp32"
-SVD64 = "svd_fp64_eps64"
-SVD32 = "svd_fp64_eps32"
 METHODS = (GELS, SVD64, SVD32)
 UNIT_KEYS = ("article_index", "layer_id", "kv_head_id", "group", "seed", "budget", "query_count")
 DEFAULT_UNITS = ((0, 23, 2, "RF"), (0, 23, 2, "RP"), (2, 23, 2, "PF"),
@@ -41,86 +41,6 @@ class AuditState:
     beta: torch.Tensor
     values: dict[str, torch.Tensor]
     records: dict[str, dict]
-
-
-def methods_for(solver: str) -> tuple[str, ...]:
-    if solver == GELS:
-        return (GELS,)
-    if solver == "svd_fp64":
-        return (SVD64, SVD32)
-    raise ValueError(f"unknown Value solver: {solver}")
-
-
-def residual_components64(design, values, target):
-    """CPU FP64 evaluation of already computed FP32 routing/teacher matrices."""
-    a, x, y = [finite(t.detach().to(device="cpu", dtype=torch.float64), n)
-               for t, n in ((design, "routing"), (values, "Value"), (target, "teacher"))]
-    prediction = finite(a @ x, "FP64 prediction")
-    if prediction.shape != y.shape:
-        raise ValueError("prediction/teacher shape mismatch")
-    sse = float(finite((prediction - y).square().sum(), "FP64 SSE"))
-    energy = float(finite(y.square().sum(), "FP64 target energy"))
-    return sse, energy
-
-
-def spectral_diagnostics(s, shape):
-    """Both numerical rank conventions use the same CPU FP64 singular values."""
-    finite(s, "singular values")
-    if s.ndim != 1 or not len(s):
-        raise ValueError("empty singular spectrum")
-    largest = float(s[0])
-    summary = {"routing_rows": shape[0], "routing_width": shape[1],
-               "sigma_max": largest, "sigma_min": float(s[-1])}
-    masks = {}
-    for label, dtype in (("eps64", torch.float64), ("eps32", torch.float32)):
-        relative = max(shape) * torch.finfo(dtype).eps
-        tolerance = largest * relative
-        keep = s > tolerance
-        rank = int(keep.sum())
-        masks[label] = keep
-        summary.update({f"rtol_{label}": relative, f"tau_{label}": tolerance,
-                        f"rank_{label}": rank, f"rank_deficient_{label}": rank < shape[1],
-                        f"kappa_eff_{label}": largest / float(s[keep][-1]) if rank else None})
-    rows = [{"singular_index": i, "sigma": float(value),
-             "relative_sigma": float(value) / largest if largest else 0.,
-             "retained_eps64": bool(masks["eps64"][i]),
-             "retained_eps32": bool(masks["eps32"][i])} for i, value in enumerate(s)]
-    return summary, rows, masks
-
-
-@torch.no_grad()
-def solve_values(design, target, solver):
-    """No fallback; the SVD branch never calls lstsq or modifies routing."""
-    methods_for(solver)
-    if design.dtype != torch.float32 or target.dtype != torch.float32:
-        raise ValueError("Value solver inputs must be the existing FP32 matrices")
-    if design.ndim != 2 or target.ndim != 2 or design.shape[0] != target.shape[0]:
-        raise ValueError("invalid Value LSQ shapes")
-    finite(design, "Value design")
-    finite(target, "Value target")
-    solutions = {}
-    if solver == GELS:
-        # Explicit driver preserves the CUDA default. CPU use is numerical testing only.
-        solutions[GELS] = finite(torch.linalg.lstsq(design, target, driver="gels").solution,
-                                 "gels Value solution")
-    a64 = design.detach().to(device="cpu", dtype=torch.float64)
-    if solver == "svd_fp64":
-        u, s, vh = torch.linalg.svd(a64, full_matrices=False)
-        finite(u, "SVD U")
-        finite(vh, "SVD Vh")
-    else:
-        s = torch.linalg.svdvals(a64)
-    summary, spectrum, masks = spectral_diagnostics(s, design.shape)
-    if solver == "svd_fp64":
-        y64 = target.detach().to(device="cpu", dtype=torch.float64)
-        for method, label in ((SVD64, "eps64"), (SVD32, "eps32")):
-            keep = masks[label]
-            if bool(keep.any()):
-                values = vh[keep].T @ ((u[:, keep].T @ y64) / s[keep, None])
-            else:
-                values = torch.zeros((a64.shape[1], y64.shape[1]), dtype=torch.float64)
-            solutions[method] = finite(values, f"{method} Value solution")
-    return solutions, summary, spectrum
 
 
 @torch.no_grad()

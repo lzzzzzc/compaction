@@ -611,6 +611,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     verdict = _refresh(tables, manifest)
     _write_outputs(output_dir, tables, manifest)
+    print(
+        f"[done] status={manifest['status']} "
+        f"fits={manifest['successful_fit_records']}/{expected_fit_records} "
+        f"evaluations={manifest['successful_eval_records']}/{expected_eval_records} "
+        f"failures={manifest['failure_count']} verdict={verdict}",
+        flush=True,
+    )
+    print(f"[saved] output_dir={output_dir}", flush=True)
     return 0 if verdict != "incomplete" else 1
 
 

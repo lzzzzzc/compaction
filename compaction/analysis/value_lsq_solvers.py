@@ -127,7 +127,8 @@ def solve_regularization_grid(
 
     ``relative_scales`` has matched spectral semantics: TSVD drops singular
     values at ``rho * sigma_max`` and ridge uses
-    ``lambda = (rho * sigma_max) ** 2``.  No fallback solver is used.
+    ``lambda = (rho * sigma_max) ** 2``. An empty sequence returns only Full LS.
+    No fallback solver is used.
     Returned tensors stay on CPU in FP64; callers must not serialize them.
     """
     if design.device.type != "cpu" or target.device.type != "cpu":
@@ -139,7 +140,7 @@ def solve_regularization_grid(
     finite(design, "regularization routing")
     finite(target, "regularization teacher")
     scales = tuple(float(value) for value in relative_scales)
-    if not scales or any(not math.isfinite(value) or value <= 0 or value >= 1 for value in scales):
+    if any(not math.isfinite(value) or value <= 0 or value >= 1 for value in scales):
         raise ValueError("relative scales must be finite values strictly between zero and one")
     if len(set(scales)) != len(scales):
         raise ValueError("relative scales must be unique")
